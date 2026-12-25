@@ -7,6 +7,8 @@ description: Use cw to review a Courseworks AES workspace, submit graded agent e
 
 Use this workflow in Orca, Codex, Claude or Antigravity. Keep the real workspace and grading history on AES.
 
+`cw tui` is for interactive human sessions in a TTY. Automated agents should use `cw … --json` and follow the explicit run ID. The TUI has no JSON mode.
+
 1. Run `cw doctor --json` and inspect `.checks`. Confirm the intended account and workspace. Use `cw ai status --json` for model, class policy and quota, and `cw ai profiles --json` for personal profile IDs. Keep credentials out of prompts and logs. A low class quota (10% or less) triggers a warning and a nonzero doctor exit.
 2. Use `cw mirror --dir ./course-review --json` to populate a dedicated, read-only review copy. Inspect it with IDE navigation, search and `git -C ./course-review log -p`. Read live paths with `cw tree` or `cw cat PATH`.
 3. For authorized changes, describe the objective, remote paths, constraints and acceptance checks in `cw run --json` via `--stdin` or `--file`. Use `--open-file` for remote context or `--selection src/main.c:10-45` for an inclusive remote line range (1-based, at most 6,000 UTF-16 units). Use `--attach` for authorized supporting material. Capture stdout separately from live traces on stderr.

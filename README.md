@@ -10,7 +10,8 @@
 
 - **100% 保留服务端评分过程**：通过 `POST /api/agent/runs`、`build`、`qemu-smoke` 等官方接口驱动线上 Harness，所有变更都带有真实的 `runId`、`TraceEvent`、`BuildRun` 与 `QemuSmokeRun` 记录。
 - **单向只读 Git 镜像（`cw mirror`）**：将远端工作区安全解压到本地并按次自动 `git commit`，随时用本地 IDE / `git diff` / `git log` 审查每一轮修改，杜绝覆盖远端或破坏评分历史。
-- **Agent / Orca 友好**。全部 23 个顶层命令均支持 `--json`，结果写入 `stdout`，进度与日志写入 `stderr`。配套 [SKILL.md](SKILL.md) 说明了如何安全跟进已有任务并验证结果。
+- **交互式终端（`cw tui`）**：在同一屏幕查看对话、实时 Trace、只读文件和 Git 差异，按 Run 发起构建、冒烟测试及结果分析。
+- **Agent / Orca 友好**。原有 23 个顶层命令均支持 `--json`，结果写入 `stdout`，进度与日志写入 `stderr`。配套 [SKILL.md](SKILL.md) 说明了如何安全跟进已有任务并验证结果。
 - **断线续看与故障分析**。用 `cw follow` 继续查看同一 Run 的执行过程，用 `cw analyze` 分析已有的构建或 QEMU 输出。`cw doctor` 可检查启动条件和班级 AI 配额。
 - **流畅的远程终端与原生 VNC**：`cw shell`、`cw lab-exec`、`cw vnc-proxy` 原生接入 OS Lab WebSocket，自动维护 `presence` 心跳并在退出时释放容器。
 - **现代 TLS 兼容性**：内置 `rustls` + `aws-lc-rs`，支持 HTTP/2、系统根证书与 TLS 1.3 后量子密钥交换（`X25519MLKEM768`），兼容各类现代 HTTPS 反代与代理链路。
@@ -101,6 +102,43 @@ git -C ./course-review log -2 -p
 
 ---
 
+## 交互式终端 `cw tui`
+
+登录后，在支持交互的终端里运行：
+
+```bash
+cw tui
+cw tui --mirror-dir ./course-review --poll-ms 1000
+```
+
+建议使用至少 80×24 的终端。顶部显示账号、班级、工作区状态、模型、推理强度、班级剩余配额、上下文用量和运行时长。启动时自动接续未完成的 Run，**只在有活动任务时轮询详情与 Trace**，间隔默认为 1000 毫秒。空闲时不会定时请求服务器，用 `F5` 或 `Ctrl+R` 手动刷新。交互界面要求标准输入与输出均为 TTY，脚本和 Agent 请使用相应的 `cw … --json` 命令。
+
+| 页面 | 操作 |
+| --- | --- |
+| `F1` / `Alt+1` 对话与 Trace | 宽度达到 110 列时左右分栏，较窄时上下排列。`PgUp/PgDn`、滚轮或浏览模式下的 `j/k` 滚动对话，`Shift+PgUp/PgDn` 滚动 Trace。 |
+| `F2` / `Alt+2` 差异与文件 | 用上下键或 `j/k` 选择文件。`d` 切换最近一次镜像提交的差异与只读预览，优先读取本地镜像，缺失时从服务器读取。`●` 标出改动文件。`a` 添加或移除待提交的文件上下文，`m` 同步镜像，`PgUp/PgDn` 翻页，左右键横向滚动。 |
+| `F3` / `Alt+3` 运行与检查点 | `r` 查看 Run，`Enter` 加载详情与 Trace，`b` 构建，成功后用 `s` 做 QEMU 冒烟测试，`A` 后选 `b` 或 `s` 分析结果。`c` 查看检查点，`R` 打开恢复确认框。**只有按 `y` 才会替换服务端当前文件**，随后同步已配置的镜像。 |
+
+按 `Esc` 离开输入框，`Tab` 切换页面，`i` 回到输入框。浏览时按 `?` 或输入时按 `F1` 查看帮助。输入提示词后按 `Enter` 提交，`Alt+Enter` 或终端能识别的 `Shift+Enter` 换行。支持括号粘贴，整段多行内容会作为草稿插入。输入 `@关键词` 后用上下键挑选文件，按 `Tab` 或 `Enter` 补全并加入上下文。
+
+| 输入框命令 | 用途 |
+| --- | --- |
+| `/help`、`/model` | 打开帮助或模型面板。上下选择个人配置或班级提供方，`Enter` 切换，左右选择推理强度并按 `e` 应用到当前个人配置。按 `t` 测试所选个人配置，位于班级行时测试当前生效配置。 |
+| `/open 远端路径`、`/unopen` | 添加或清空远端文件上下文，最多 12 个。 |
+| `/attach 本地路径`、`/detach` | 添加或清空附件，最多 12 个。提交时才上传到官方暂存接口。 |
+| `/select src/main.c:10-45`、`/unselect` | 设置或清除远端选区。行号从 1 开始，含首尾两行。 |
+| `/compact`、`/mirror` | 压缩对话并刷新用量，或单向同步本地 Git 镜像。未指定目录时，手动同步使用 `./cw-mirror`。 |
+| `/build`、`/smoke`、`/analyze build`、`/analyze smoke` | 对当前或最近的 Run 执行正式构建、冒烟测试或分析。 |
+| `/shell`、`/stop`、`/quit` | 进入实验终端、请求停止活动 Run 或退出界面。 |
+
+- `Ctrl+E` 暂时退出全屏，用 `$VISUAL`、`$EDITOR` 或默认的 `vi` 编辑**提示词临时文件**。保存退出后自动载入草稿，检查后再按 `Enter` 提交。
+- `Ctrl+L` 暂停界面，进入原生 `cw shell`。退出 Shell 后自动恢复界面并刷新数据。实验终端适合只读排查，正式修改、构建和验证应通过 Run 完成，才能关联评分记录。
+- `Ctrl+C` 依次按当前状态关闭弹窗、停止活动 Run、清空草稿或退出。`Ctrl+Q` 或 `/quit` 在有活动 Run 时会询问：`d` 保留远端运行并退出，`s` 请求停止后退出，`Esc` 返回。
+- 所有文件视图均为只读。界面会在本地拦截 `/new`，避免重置工作区、丢失 `.eva_history` 和历史会话。
+- 为避免大型提交拖慢终端，差异面板最多显示 1 MiB，超出时会在末尾提示。完整内容可用 `git -C ./course-review show --stat --patch HEAD` 查看。
+
+---
+
 ## 接入 Orca / 其他 Coding Agent
 
 `install.sh` 默认已将 [SKILL.md](SKILL.md) 安装到 `~/.agents/skills/cw-cli/SKILL.md`。你也可以手动复制或软链接到对应 Agent 的 skills 目录：
@@ -151,6 +189,7 @@ cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
 | `cw login --email EMAIL [--url URL] [--account-id ID]` | 登录并安全保存会话（多账号时支持选择 `accountId`） |
 | `cw logout [--all]` | 退出登录，按需删除当前配置文件 |
 | `cw doctor` | 检查站点、认证、工作区、AI、活动任务和本地镜像 |
+| `cw tui [--mirror-dir DIR] [--poll-ms MS]` | 交互式终端，仅供人工操作，不支持 `--json` |
 | `cw ai [status]` | 查看生效的模型、推理强度、班级策略及每日配额 |
 | `cw ai profiles` | 列出个人配置及选中状态，密钥仅显示掩码 |
 | `cw ai use PROFILE_ID` 或 `cw ai use --class` | 选择个人配置或班级提供的 AI 服务 |
@@ -236,6 +275,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ./target/release/cw --help
+./target/release/cw tui --help
 ```
 
 Agent 工作流规范详见 [SKILL.md](SKILL.md)。

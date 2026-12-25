@@ -1124,3 +1124,299 @@ async fn doctor_returns_structured_failure_for_missing_or_invalid_url() {
         assert_eq!(check(&result, "server_health")["status"], "fail");
     }
 }
+
+#[tokio::test]
+async fn tui_help_json_and_piped_input() {
+    let f = Fixture::start().await;
+    let out = f.output(&["tui", "--help"]).await;
+    success(&out);
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("--mirror-dir <DIR>")
+            && help.contains("--poll-ms <MS>")
+            && help.contains("1000")
+    );
+    for (args, error) in [
+        (
+            &["tui", "--json"][..],
+            "cw tui is interactive and does not support --json",
+        ),
+        (&["tui"][..], "requires an interactive TTY"),
+    ] {
+        let out = f.cli(args).stdin(Stdio::null()).output().await.unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(error));
+    }
+    assert!(f.calls().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+mod interactive {
+    use super::*;
+    use tokio::{
+        process::{Child, ChildStdin},
+        task::JoinHandle,
+        time::sleep,
+    };
+
+    struct Tui {
+        child: Child,
+        input: ChildStdin,
+        output: JoinHandle<Vec<u8>>,
+    }
+    impl Tui {
+        async fn open(f: &Fixture) -> Self {
+            let mut child = tokio::process::Command::new("script")
+                .current_dir(f.dir.path())
+                .env("CW_URL", &f.url)
+                .env("CW_TOKEN", "mock+token&=")
+                .env("CW_BIN", env!("CARGO_BIN_EXE_cw"))
+                .env("SHELL", "/bin/bash")
+                .env("TMPDIR", f.dir.path())
+                .env("VISUAL", r#"sh -c 'printf " edited" >> "$1"' editor"#)
+                .args([
+                    "-qfec",
+                    r#"
+                    stty cols 100 rows 30
+                    before=$(stty -g)
+                    "$CW_BIN" --config config.json tui --poll-ms 25
+                    result=$?
+                    test "$before" = "$(stty -g)" || exit 43
+                    exit "$result"
+                "#,
+                    "tty.log",
+                ])
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take().unwrap();
+            let mut reader = child.stdout.take().unwrap();
+            let output = tokio::spawn(async move {
+                let mut bytes = vec![];
+                reader.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            });
+            for path in [
+                "auth/me",
+                "workspace/status",
+                "ai/settings",
+                "ai/class-provider",
+                "ai/profiles",
+                "agent/chat-sessions",
+                "agent/chat-sessions/context-usage",
+                "agent/runs",
+                "workspace/tree",
+                "agent/checkpoints",
+            ] {
+                f.wait_for(&format!("GET /api/{path}")).await;
+            }
+            Self {
+                child,
+                input,
+                output,
+            }
+        }
+
+        async fn keys(&mut self, keys: &[u8]) {
+            self.input.write_all(keys).await.unwrap();
+        }
+        async fn exit(mut self, keys: &[u8]) -> String {
+            self.keys(keys).await;
+            let status = timeout(Duration::from_secs(6), self.child.wait())
+                .await
+                .expect("TUI hung")
+                .unwrap();
+            let output = String::from_utf8_lossy(&self.output.await.unwrap()).to_string();
+            assert!(status.success(), "{status}: {output}");
+            for mode in ["1049", "2004", "1000"] {
+                let on = output.matches(&format!("\x1b[?{mode}h")).count();
+                let off = output.matches(&format!("\x1b[?{mode}l")).count();
+                assert!(on > 0 && on == off, "terminal mode {mode}: {on}/{off}");
+            }
+            output
+        }
+    }
+
+    async fn wait_count(f: &Fixture, call: &str, n: usize) {
+        timeout(Duration::from_secs(5), async {
+            while f.calls().iter().filter(|s| *s == call).count() < n {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {call}: {:?}", f.calls()));
+    }
+
+    async fn wait_screen(f: &Fixture, text: &str) {
+        timeout(Duration::from_secs(5), async {
+            while !fs::read_to_string(f.dir.path().join("tty.log"))
+                .unwrap_or_default()
+                .contains(text)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("screen did not contain {text}"));
+    }
+
+    #[tokio::test]
+    async fn selected_run_actions_and_remote_preview() {
+        let f = Fixture::start().await;
+        f.server.reply(
+            "GET /api/agent/runs",
+            200,
+            json!({"runs":[{"id":"r1","status":"completed","prompt":"SELECTED_RUN"}]}),
+        );
+        f.server.polls.store(3, SeqCst);
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"\x1b3").await;
+        wait_screen(&f, "SELECTED_RUN").await;
+        tui.keys(b"\r").await;
+        f.wait_for("GET /api/agent/runs/r1/trace").await;
+        for (i, (key, endpoint)) in [
+            (b"b".as_slice(), "agent/runs/r1/build"),
+            (b"s", "agent/runs/r1/qemu-smoke"),
+            (b"Ab", "agent/build-runs/build1/analyze"),
+            (b"As", "agent/qemu-smoke-runs/smoke1/analyze"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tui.keys(key).await;
+            f.wait_for(&format!("POST /api/{endpoint}")).await;
+            wait_count(&f, "GET /api/agent/runs", i + 2).await;
+        }
+        tui.keys(b"\x1b2d").await;
+        f.wait_for("GET /api/workspace/file").await;
+        tui.exit(b"\x11").await;
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_stops_once_without_quitting() {
+        let f = Fixture::start().await;
+        f.server.hang.store(true, SeqCst);
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"inspect\r").await;
+        f.wait_for("GET /api/agent/runs/r1/trace").await;
+        tui.keys(b"\x03").await;
+        f.wait_for("POST /api/agent/runs/r1/stop").await;
+        wait_count(&f, "GET /api/agent/runs", 3).await;
+        tui.exit(b"\x11").await;
+        assert_eq!(f.calls().iter().filter(|s| s.ends_with("/stop")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_is_quiet_refresh_is_explicit_and_reset_is_blocked() {
+        let f = Fixture::start().await;
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"/new\r").await;
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(f.calls().len(), 10, "{:?}", f.calls());
+        tui.keys(b"\x12").await;
+        wait_count(&f, "GET /api/agent/runs", 2).await;
+        let output = tui.exit(b"\x11").await;
+        assert!(output.contains(".eva_history"));
+        assert!(f.calls().iter().all(|s| s.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn auto_follow_stop_or_detach_restores_tty() {
+        for stop in [false, true] {
+            let f = Fixture::start().await;
+            f.server.reply(
+                "GET /api/agent/runs",
+                200,
+                json!({"runs":[{"id":"r1","status":"planning"}]}),
+            );
+            f.server.hang.store(true, SeqCst);
+            let tui = Tui::open(&f).await;
+            wait_count(&f, "GET /api/agent/runs/r1/trace", 2).await;
+            let output = tui.exit(if stop { b"\x11s" } else { b"\x11d" }).await;
+            assert!(output.contains("read_file"));
+            assert_eq!(
+                f.calls()
+                    .iter()
+                    .filter(|s| s.as_str() == "POST /api/agent/runs/r1/stop")
+                    .count(),
+                usize::from(stop)
+            );
+            assert_eq!(f.saved()["last_run_id"], "r1");
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_round_trip_then_graded_submit_stops_polling() {
+        let f = Fixture::start().await;
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"/open dir/f\r\x1b[200~first\nnext\x1b[201~\x05")
+            .await;
+        wait_screen(&f, "edited").await;
+        assert!(!f.calls().iter().any(|s| s.starts_with("POST")));
+        tui.keys(b"\r").await;
+        wait_count(&f, "GET /api/agent/runs/r1/trace", 3).await;
+        wait_count(&f, "GET /api/agent/runs", 3).await;
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(f.server.polls.load(SeqCst), 3);
+        assert_eq!(
+            f.body("POST /api/agent/runs")["openFiles"],
+            json!(["dir/f"])
+        );
+        assert_eq!(
+            f.body("POST /api/agent/runs")["prompt"],
+            "first\nnext edited"
+        );
+        let output = tui.exit(b"\x11").await;
+        // Ratatui can replace the space between words with cursor movement.
+        assert!(output.contains("patch") && output.contains("done"));
+    }
+
+    #[tokio::test]
+    async fn mirror_preview_and_confirmed_checkpoint_use_official_routes() {
+        let f = Fixture::start().await;
+        *f.server.zip.lock().unwrap() = archive(&[("dir/f", "PREVIEW_DATA")]);
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"/mirror\r").await;
+        wait_count(&f, "GET /api/agent/runs", 2).await;
+        assert!(f.dir.path().join("cw-mirror/.git").is_dir());
+        tui.keys(b"\x1b2d").await;
+        wait_screen(&f, "PREVIEW_DATA").await;
+        assert!(!f.calls().contains(&"GET /api/workspace/file".to_owned()));
+        tui.keys(b"\x1b3cRnRy").await;
+        f.wait_for("POST /api/agent/checkpoints/restore").await;
+        wait_count(&f, "GET /api/workspace/export.zip", 2).await;
+        wait_count(&f, "GET /api/agent/runs", 3).await;
+        let output = tui.exit(b"\x11").await;
+        assert_eq!(
+            f.body("POST /api/agent/checkpoints/restore"),
+            json!({"checkpointId":"checkpoint1"})
+        );
+        assert_eq!(
+            f.calls().iter().filter(|s| s.starts_with("POST")).count(),
+            1
+        );
+        assert!(output.contains("Read-only") && output.contains("Confirm checkpoint"));
+    }
+
+    #[tokio::test]
+    async fn native_shell_releases_keyboard_back_to_composer() {
+        let f = Fixture::start().await;
+        let mut tui = Tui::open(&f).await;
+        tui.keys(b"\x0c").await;
+        f.wait_for("resize").await;
+        tui.keys(b"x").await;
+        f.wait_for("presence exit").await;
+        wait_count(&f, "GET /api/agent/runs", 2).await;
+        tui.keys(b"/compact\r").await;
+        f.wait_for("POST /api/agent/chat-sessions/compact").await;
+        let output = tui.exit(b"\x11").await;
+        assert!(output.contains("shell data"));
+        assert_eq!(f.body("input")["data"], "x");
+        assert!(
+            f.calls()
+                .contains(&"DELETE /api/workspace/lab/shells/ws:shell:1".to_string())
+        );
+    }
+}

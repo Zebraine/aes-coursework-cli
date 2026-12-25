@@ -3,6 +3,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use anyhow::{Result, bail, ensure};
 use crossterm::terminal;
 use serde_json::json;
+#[cfg(not(unix))]
 use tokio::sync::mpsc;
 
 use super::{Event, Socket, receive, send};
@@ -23,8 +24,69 @@ async fn resize(socket: &mut Socket) -> Result<()> {
     .await
 }
 
+fn decode(carry: &mut Vec<u8>, data: &[u8]) -> Option<String> {
+    carry.extend_from_slice(data);
+    let len = match std::str::from_utf8(carry) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => carry.len(),
+    };
+    if len == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&carry[..len]).into_owned();
+    carry.drain(..len);
+    Some(text)
+}
+
+// A separate nonblocking descriptor leaves stdin's flags untouched. Dropping
+// this reader on shell exit immediately returns keyboard ownership to the TUI.
+#[cfg(unix)]
+struct Input {
+    fd: tokio::io::unix::AsyncFd<std::fs::File>,
+    carry: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Input {
+    fn open() -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/tty")?;
+        Ok(Self {
+            // SAFETY: AsyncFd takes sole ownership of the open File. It never
+            // exposes a mutable handle or replaces the descriptor.
+            fd: unsafe { tokio::io::unix::AsyncFd::register(tty)? },
+            carry: Vec::new(),
+        })
+    }
+
+    async fn recv(&mut self) -> Option<io::Result<String>> {
+        let mut buf = [0; 4096];
+        loop {
+            let mut ready = match self.fd.readable().await {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            match ready.try_io(|fd| fd.get_ref().read(&mut buf)) {
+                Err(_) => continue,
+                Ok(Ok(0)) => return None,
+                Ok(Ok(n)) => {
+                    if let Some(text) = decode(&mut self.carry, &buf[..n]) {
+                        return Some(Ok(text));
+                    }
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
 // Keep the blocking terminal read off Tokio's blocking pool. A pending stdin read
 // must not keep the runtime alive when the other end disconnects.
+#[cfg(not(unix))]
 fn input() -> mpsc::Receiver<io::Result<String>> {
     let (tx, rx) = mpsc::channel(16);
     std::thread::spawn(move || {
@@ -41,17 +103,10 @@ fn input() -> mpsc::Receiver<io::Result<String>> {
                     break;
                 }
             };
-            carry.extend_from_slice(&buf[..n]);
-            let len = match std::str::from_utf8(&carry) {
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                _ => carry.len(),
-            };
-            if len > 0 {
-                let text = String::from_utf8_lossy(&carry[..len]).into_owned();
-                carry.drain(..len);
-                if tx.blocking_send(Ok(text)).is_err() {
-                    break;
-                }
+            if let Some(text) = decode(&mut carry, &buf[..n])
+                && tx.blocking_send(Ok(text)).is_err()
+            {
+                break;
             }
         }
     });
@@ -70,6 +125,9 @@ pub(super) async fn interactive(socket: &mut Socket, json_output: bool) -> Resul
     } else {
         Box::new(io::stdout())
     };
+    #[cfg(unix)]
+    let mut input = Input::open()?;
+    #[cfg(not(unix))]
     let mut input = input();
     #[cfg(unix)]
     let mut changes =

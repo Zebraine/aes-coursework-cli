@@ -28,6 +28,18 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Open the interactive Courseworks terminal UI (requires a TTY)
+    ///
+    /// Use F1–F3 for Chat, Files and Runs, /help for shortcuts, Ctrl+Q to quit.
+    /// For automation, use the other commands with --json.
+    Tui {
+        /// Use this local Git mirror for read-only previews and automatic sync
+        #[arg(long, value_name = "DIR")]
+        mirror_dir: Option<PathBuf>,
+        /// Time between active run polls in milliseconds
+        #[arg(long, value_name = "MS", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+        poll_ms: u64,
+    },
     /// Sign in and securely store the account
     Login(Login),
     /// Sign out and forget the current account locally

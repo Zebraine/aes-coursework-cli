@@ -25,6 +25,7 @@ pub struct Config {
     pub last_run_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct State {
     pub path: PathBuf,
     pub config: Config,

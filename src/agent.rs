@@ -144,7 +144,7 @@ pub fn active(list: &Value) -> Result<Option<&str>> {
         .transpose()
 }
 
-fn selection_spec(spec: &str) -> Result<(&str, usize, usize)> {
+pub(crate) fn selection_spec(spec: &str) -> Result<(&str, usize, usize)> {
     let (path, range) = spec
         .rsplit_once(':')
         .context("expected --selection PATH:START[-END]")?;

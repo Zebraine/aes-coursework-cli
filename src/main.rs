@@ -8,6 +8,7 @@ mod events;
 mod lab;
 mod mirror;
 mod render;
+mod tui;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -21,7 +22,7 @@ use cli::{AiCommand, Artifact, Cli, Command};
 use config::State;
 use lab::Operation;
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match dispatch(Cli::parse()).await {
@@ -83,6 +84,16 @@ fn show_doctor(report: doctor::Report, json_output: bool) -> u8 {
 
 async fn dispatch(cli: Cli) -> Result<u8> {
     let json_output = cli.json;
+    if matches!(cli.command, Command::Tui { .. }) {
+        ensure!(
+            !json_output,
+            "cw tui is interactive and does not support --json"
+        );
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "cw tui requires an interactive TTY on stdin and stdout"
+        );
+    }
     let (mut state, api) = match State::load(&cli) {
         Err(err) if matches!(cli.command, Command::Doctor) => {
             return Ok(show_doctor(
@@ -94,6 +105,13 @@ async fn dispatch(cli: Cli) -> Result<u8> {
     };
     let mut code = 0;
     let result = match cli.command {
+        Command::Tui {
+            mirror_dir,
+            poll_ms,
+        } => {
+            tui::run(api, state, mirror_dir, Duration::from_millis(poll_ms)).await?;
+            return Ok(0);
+        }
         Command::Login(args) => return state.login(&api, args, json_output).await,
         Command::Logout { all } => logout(&mut state, &api, all).await?,
         Command::Doctor => {

@@ -148,7 +148,7 @@ pub async fn clean(root: PathBuf) -> Result<bool> {
     .await?
 }
 
-fn protected(path: &Path) -> bool {
+pub(crate) fn protected(path: &Path) -> bool {
     path.iter().any(|part| {
         let name = part.to_string_lossy();
         let name = name.trim_end_matches(['.', ' ']);
@@ -156,7 +156,7 @@ fn protected(path: &Path) -> bool {
     })
 }
 
-fn validate(path: &Path) -> Result<()> {
+pub(crate) fn validate(path: &Path) -> Result<()> {
     ensure!(
         !path.as_os_str().is_empty()
             && path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -404,7 +404,7 @@ fn apply(root: &Path, zip: File, message: Option<String>, ctx: &RunContext) -> R
     Ok(report)
 }
 
-fn command(root: &Path) -> Command {
+pub(crate) fn command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(root)
@@ -429,7 +429,7 @@ fn command(root: &Path) -> Command {
     command
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(root)
         .args(args)
         .output()
