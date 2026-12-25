@@ -1134,6 +1134,8 @@ async fn tui_help_json_and_piped_input() {
     assert!(
         help.contains("--mirror-dir <DIR>")
             && help.contains("--poll-ms <MS>")
+            && help.contains("--refresh-secs <SECS>")
+            && help.contains("[default: 5]")
             && help.contains("1000")
     );
     for (args, error) in [
@@ -1166,8 +1168,13 @@ mod interactive {
     }
     impl Tui {
         async fn open(f: &Fixture) -> Self {
+            Self::with_refresh(f, 5).await
+        }
+
+        async fn with_refresh(f: &Fixture, seconds: u64) -> Self {
             let mut child = tokio::process::Command::new("script")
                 .current_dir(f.dir.path())
+                .env("REFRESH_SECS", seconds.to_string())
                 .env("CW_URL", &f.url)
                 .env("CW_TOKEN", "mock+token&=")
                 .env("CW_BIN", env!("CARGO_BIN_EXE_cw"))
@@ -1179,7 +1186,7 @@ mod interactive {
                     r#"
                     stty cols 100 rows 30
                     before=$(stty -g)
-                    "$CW_BIN" --config config.json tui --poll-ms 25
+                    "$CW_BIN" --config config.json tui --poll-ms 25 --refresh-secs "$REFRESH_SECS"
                     result=$?
                     test "$before" = "$(stty -g)" || exit 43
                     exit "$result"
@@ -1222,6 +1229,11 @@ mod interactive {
         async fn keys(&mut self, keys: &[u8]) {
             self.input.write_all(keys).await.unwrap();
         }
+        async fn click(&mut self, x: u16, y: u16) {
+            // SGR mouse reports are 1-based and arrive through EventStream.
+            self.keys(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes())
+                .await;
+        }
         async fn exit(mut self, keys: &[u8]) -> String {
             self.keys(keys).await;
             let status = timeout(Duration::from_secs(6), self.child.wait())
@@ -1260,6 +1272,25 @@ mod interactive {
         })
         .await
         .unwrap_or_else(|_| panic!("screen did not contain {text}"));
+    }
+
+    #[tokio::test]
+    async fn mouse_reports_switch_tabs_preview_and_add_context() {
+        let f = Fixture::start().await;
+        let mut tui = Tui::open(&f).await;
+        tui.click(24, 3).await; // F2
+        tui.click(2, 30).await; // Diff/Preview
+        f.wait_for("GET /api/workspace/file").await;
+        tui.click(20, 30).await; // +Context
+        tui.click(3, 3).await; // F1
+        tui.keys(b"explain\r").await;
+        f.wait_for("POST /api/agent/runs").await;
+        assert_eq!(
+            f.body("POST /api/agent/runs")["openFiles"],
+            json!(["dir/f"])
+        );
+        wait_count(&f, "GET /api/agent/runs", 3).await;
+        tui.exit(b"\x11").await;
     }
 
     #[tokio::test]
@@ -1309,17 +1340,86 @@ mod interactive {
     }
 
     #[tokio::test]
-    async fn idle_is_quiet_refresh_is_explicit_and_reset_is_blocked() {
+    async fn disabled_idle_sync_allows_explicit_refresh_and_blocks_reset() {
         let f = Fixture::start().await;
-        let mut tui = Tui::open(&f).await;
+        let mut tui = Tui::with_refresh(&f, 0).await;
         tui.keys(b"/new\r").await;
-        sleep(Duration::from_millis(250)).await;
+        sleep(Duration::from_millis(1100)).await;
         assert_eq!(f.calls().len(), 10, "{:?}", f.calls());
         tui.keys(b"\x12").await;
         wait_count(&f, "GET /api/agent/runs", 2).await;
         let output = tui.exit(b"\x11").await;
         assert!(output.contains(".eva_history"));
         assert!(f.calls().iter().all(|s| s.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn background_sync_is_light_and_discovers_completed_work() {
+        let f = Fixture::start().await;
+        let tui = Tui::with_refresh(&f, 1).await;
+        f.server.reply(
+            "GET /api/agent/chat-sessions",
+            200,
+            json!({"chat":{"history":[{"role":"assistant","content":"NEW_CHAT_TURN"}]}}),
+        );
+        wait_screen(&f, "NEW_CHAT_TURN").await;
+        wait_count(&f, "GET /api/agent/runs", 2).await;
+        wait_count(&f, "GET /api/agent/chat-sessions/context-usage", 2).await;
+        assert_eq!(
+            f.calls().len(),
+            13,
+            "unexpected idle reads: {:?}",
+            f.calls()
+        );
+        f.server.reply(
+            "GET /api/agent/runs",
+            200,
+            json!({"runs":[{"id":"external","status":"completed"}]}),
+        );
+        wait_count(&f, "GET /api/workspace/tree", 2).await;
+        wait_count(&f, "GET /api/agent/checkpoints", 2).await;
+        wait_count(&f, "GET /api/agent/runs", 4).await;
+        tui.exit(b"\x11").await;
+        let calls = f.calls();
+        for (path, count) in [
+            ("GET /api/ai/profiles", 1),
+            ("GET /api/workspace/tree", 2),
+            ("GET /api/agent/checkpoints", 2),
+            ("GET /api/agent/runs/external", 0),
+        ] {
+            assert_eq!(
+                calls.iter().filter(|s| *s == path).count(),
+                count,
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_sync_follows_external_run_and_keeps_conversation_fresh() {
+        let f = Fixture::start().await;
+        let tui = Tui::with_refresh(&f, 1).await;
+        let active = json!({"id":"r1","status":"planning","prompt":"EXTERNAL_TASK"});
+        f.server
+            .reply("GET /api/agent/runs/r1", 200, json!({"run":active}));
+        f.server
+            .reply("GET /api/agent/runs", 200, json!({"runs":[active]}));
+        wait_count(&f, "GET /api/agent/runs/r1/trace", 2).await;
+        wait_screen(&f, "EXTERNAL_TASK").await;
+        f.server.reply("GET /api/agent/runs/r1",200,json!({"run":{"id":"r1","status":"planning","currentStep":"review","responseMarkdown":"LIVE_PARTIAL"}}));
+        wait_screen(&f, "LIVE_PARTIAL").await;
+        f.server.reply("GET /api/agent/chat-sessions",200,json!({"chat":{"history":[{"role":"user","runId":"r1","content":"EXTERNAL_TASK"},{"role":"assistant","content":"FRESH_TURN"}]}}));
+        wait_screen(&f, "FRESH_TURN").await;
+        wait_count(&f, "GET /api/agent/chat-sessions/context-usage", 3).await;
+        assert_eq!(
+            f.calls()
+                .iter()
+                .filter(|s| s.as_str() == "GET /api/agent/runs")
+                .count(),
+            2
+        );
+        tui.exit(b"\x11d").await;
+        assert!(f.calls().iter().all(|call| call.starts_with("GET ")));
     }
 
     #[tokio::test]

@@ -108,8 +108,16 @@ async fn dispatch(cli: Cli) -> Result<u8> {
         Command::Tui {
             mirror_dir,
             poll_ms,
+            refresh_secs,
         } => {
-            tui::run(api, state, mirror_dir, Duration::from_millis(poll_ms)).await?;
+            tui::run(
+                api,
+                state,
+                mirror_dir,
+                Duration::from_millis(poll_ms),
+                Duration::from_secs(refresh_secs),
+            )
+            .await?;
             return Ok(0);
         }
         Command::Login(args) => return state.login(&api, args, json_output).await,

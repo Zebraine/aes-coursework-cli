@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,7 +49,7 @@ pub async fn action(api: &Api, id: &str, action: &str) -> Result<Value> {
     api.post(&format!("{RUNS}/{id}/{action}"), json!({})).await
 }
 
-fn terminal(run: &Value) -> bool {
+pub(crate) fn terminal(run: &Value) -> bool {
     !run["finishedAt"].is_null()
         || matches!(
             run["status"].as_str(),
@@ -268,18 +268,49 @@ pub async fn follow(
 
 #[derive(Default)]
 struct Progress {
-    status: Option<String>,
-    seen: HashSet<(String, String)>,
+    snapshot: Value,
+    steps: HashMap<String, Value>,
+}
+
+const PROGRESS_FIELDS: [&str; 7] = [
+    "prompt",
+    "status",
+    "currentStep",
+    "responseMarkdown",
+    "finalAnswerMarkdown",
+    "errorMessage",
+    "finishedAt",
+];
+
+pub(crate) fn snapshot(run: &Value, id: &str) -> Value {
+    let mut snapshot = json!({"id":id});
+    for key in PROGRESS_FIELDS {
+        if let Some(value) = run.get(key) {
+            snapshot[key] = value.clone();
+        }
+    }
+    snapshot
 }
 
 impl Progress {
     fn update(&mut self, ctx: &RunContext, id: &str, result: &Value) -> Result<()> {
-        let status = field(&result["run"], "status")?;
-        if self.status.as_deref() != Some(status) {
-            self.status = Some(status.to_owned());
+        let run = &result["run"];
+        let status = field(run, "status")?;
+        if self.snapshot["status"] != status {
             ctx.emit(RunEvent::StatusChanged {
                 run_id: id.into(),
                 status: status.into(),
+            });
+        }
+        // Do not copy the entire detail payload (trace events, artifacts and
+        // build logs) into the UI queue on each poll.
+        if PROGRESS_FIELDS
+            .iter()
+            .any(|key| self.snapshot[*key] != run[*key])
+        {
+            self.snapshot = snapshot(run, id);
+            ctx.emit(RunEvent::RunProgress {
+                run: self.snapshot.clone(),
             });
         }
         for (index, step) in result["trace"]
@@ -292,10 +323,9 @@ impl Progress {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| index.to_string());
-            if self.seen.insert((
-                key,
-                step["stepStatus"].as_str().unwrap_or_default().to_owned(),
-            )) {
+            // A running step can gain output before its status changes.
+            if self.steps.get(&key) != Some(step) {
+                self.steps.insert(key, step.clone());
                 ctx.emit(RunEvent::TraceStep(step.clone()));
             }
         }
@@ -521,6 +551,32 @@ mod tests {
     }
 
     #[test]
+    fn streaming_updates_without_a_status_transition() {
+        let (ctx, mut rx, _cancel) = RunContext::channel();
+        let mut progress = Progress::default();
+        let mut data = json!({"run":{"status":"planning","prompt":"task","buildRuns":[{"log":"large"}]},
+            "trace":[{"id":"t","stepStatus":"running","stepName":"read"}]});
+        progress.update(&ctx, "r", &data).unwrap();
+        while rx.try_recv().is_ok() {}
+        data["run"]["currentStep"] = json!("review");
+        data["run"]["responseMarkdown"] = json!("first part");
+        data["trace"][0]["outputSummaryMarkdown"] = json!("file loaded");
+        progress.update(&ctx, "r", &data).unwrap();
+        progress.update(&ctx, "r", &data).unwrap();
+        let RunEvent::RunProgress { run } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(run["prompt"], "task");
+        assert_eq!(run["currentStep"], "review");
+        assert_eq!(run["responseMarkdown"], "first part");
+        assert!(run.get("buildRuns").is_none());
+        assert!(
+            matches!(rx.try_recv(),Ok(RunEvent::TraceStep(step)) if step["outputSummaryMarkdown"]=="file loaded")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn events_only_report_transitions() {
         let (ctx, mut rx, _cancel) = RunContext::channel();
         let mut tracker = Progress::default();
@@ -534,6 +590,9 @@ mod tests {
         for (run_status, step_status) in [("planning", "running"), ("completed", "success")] {
             assert!(
                 matches!(rx.try_recv(),Ok(RunEvent::StatusChanged{run_id,status}) if status==run_status && run_id=="r")
+            );
+            assert!(
+                matches!(rx.try_recv(),Ok(RunEvent::RunProgress{run}) if run["status"]==run_status && run["id"]=="r")
             );
             assert!(
                 matches!(rx.try_recv(),Ok(RunEvent::TraceStep(step)) if step["stepStatus"]==step_status)
@@ -622,6 +681,9 @@ mod tests {
                 assert!(matches!(result, Outcome::Completed { failed: false, .. }));
                 assert!(
                     matches!(events.try_recv(),Ok(RunEvent::StatusChanged{status,..}) if status=="completed")
+                );
+                assert!(
+                    matches!(events.try_recv(), Ok(RunEvent::RunProgress {run}) if run["id"]=="submitted")
                 );
                 assert!(
                     matches!(events.try_recv(),Ok(RunEvent::Finished{run,trace}) if run["id"]=="submitted" && trace==json!([]))

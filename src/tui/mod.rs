@@ -1,8 +1,11 @@
 mod controls;
 mod diff;
 mod input;
+mod mouse;
 mod service;
 mod state;
+#[cfg(test)]
+mod tests;
 mod ui;
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +13,7 @@ use crossterm::{
     cursor::Show,
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        EventStream,
+        Event, EventStream, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -147,7 +150,24 @@ async fn terminated() -> io::Result<()> {
     std::future::pending().await
 }
 
-pub async fn run(api: Api, state: State, dir: Option<PathBuf>, interval: Duration) -> Result<()> {
+// Mouse capture also reports every pointer movement. Only redraw for events
+// that can change the display.
+async fn next_input(input: &mut EventStream) -> Result<Event> {
+    loop {
+        let event = input.next().await.context("terminal input closed")??;
+        if !matches!(&event,Event::Mouse(m) if m.kind==MouseEventKind::Moved) {
+            return Ok(event);
+        }
+    }
+}
+
+pub async fn run(
+    api: Api,
+    state: State,
+    dir: Option<PathBuf>,
+    interval: Duration,
+    idle_refresh: Duration,
+) -> Result<()> {
     let mut app = App::new(dir.or_else(|| state.config.mirror_dir.clone()));
     let (tx, mut messages) = mpsc::unbounded_channel();
     let service = Service {
@@ -164,7 +184,20 @@ pub async fn run(api: Api, state: State, dir: Option<PathBuf>, interval: Duratio
     let termination = terminated();
     tokio::pin!(termination);
     service.refresh(&mut app, true);
+    // Keep the deadline across redraws, user input and incoming trace events.
+    let mut sync_period = idle_refresh;
+    let sync = tokio::time::sleep(sync_period);
+    tokio::pin!(sync);
     loop {
+        let period = if app.watching() {
+            Duration::from_secs(3)
+        } else {
+            idle_refresh
+        };
+        if period != sync_period {
+            sync_period = period;
+            sync.set(tokio::time::sleep(period));
+        }
         if app
             .toast
             .as_ref()
@@ -174,7 +207,7 @@ pub async fn run(api: Api, state: State, dir: Option<PathBuf>, interval: Duratio
         }
         terminal.draw(|frame| ui::render(frame, &mut app))?;
         let effect = tokio::select! {
-            event=input.next()=>app.input(event.context("terminal input closed")??),
+            event=next_input(&mut input)=>app.input(event?),
             Some(msg)=messages.recv()=> {
                 let mut effect=app.update(msg);
                 for _ in 0..128 {
@@ -182,12 +215,17 @@ pub async fn run(api: Api, state: State, dir: Option<PathBuf>, interval: Duratio
                     let Ok(msg)=messages.try_recv() else { break; };
                     effect=app.update(msg);
                 }
+                service.refresh_workspace_if_needed(&mut app);
                 effect
             }
             signal=&mut termination=>{signal?;break;}
             _=guard.panicked.notified()=>anyhow::bail!("A TUI worker panicked"),
             signal=tokio::signal::ctrl_c()=>{signal?;app.interrupt()}
-            // Only animation and toast expiry are timed. Network reads are driven by actions.
+            _=&mut sync, if !sync_period.is_zero() => {
+                service.poll_sync(&mut app);
+                sync.set(tokio::time::sleep(sync_period));
+                Effect::None
+            }
             _=tokio::time::sleep(Duration::from_millis(125)),if app.busy.is_some() || app.toast.is_some()=>{
                 app.tick=app.tick.wrapping_add(1);
                 Effect::None
@@ -202,6 +240,7 @@ pub async fn run(api: Api, state: State, dir: Option<PathBuf>, interval: Duratio
                 }
             }
             Effect::Refresh | Effect::Reload => {
+                sync.set(tokio::time::sleep(sync_period));
                 service.refresh(&mut app, matches!(effect, Effect::Refresh))
             }
             Effect::Detail(id) => service.detail(id),

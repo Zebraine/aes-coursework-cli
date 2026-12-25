@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     diff,
-    state::{App, Finished, Job, Resource, UiMessage},
+    state::{App, Fetch, Finished, Job, Resource, UiMessage},
 };
 use crate::{
     agent::{self, Outcome, WatchOptions},
@@ -28,9 +28,65 @@ pub struct Service {
 }
 
 impl Service {
+    /// Independent reads keep a slow endpoint from piling up requests or
+    /// delaying discovery of a new run on another client.
+    fn fetch(&self, app: &mut App, resource: Resource, scope: Fetch) {
+        use Resource::*;
+        if app.reads.contains_key(&resource) {
+            return;
+        }
+        app.reads.insert(resource, scope);
+        let generation = app.generation;
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let request = async {
+                match resource {
+                    Account => api.get("auth/me").await,
+                    Workspace => api.get("workspace/status").await,
+                    Ai => ai::status(&api).await,
+                    Profiles => ai::execute(&api, &AiCommand::Profiles).await,
+                    Chat => api.get("agent/chat-sessions").await,
+                    Usage => api.get("agent/chat-sessions/context-usage").await,
+                    Runs => agent::list(&api, 20).await,
+                    Tree => api.get("workspace/tree").await,
+                    Checkpoints => api.get("agent/checkpoints").await,
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(30), request)
+                .await
+                .context("refresh timed out")
+                .and_then(|r| r);
+            let _ = tx.send(UiMessage::Data(generation, resource, result));
+        });
+    }
+
+    pub fn poll_sync(&self, app: &mut App) {
+        if app.busy.is_none() {
+            self.fetch(app, Resource::Runs, Fetch::Background);
+        }
+        self.fetch(app, Resource::Chat, Fetch::Background);
+        self.fetch(app, Resource::Usage, Fetch::Background);
+    }
+
+    pub fn refresh_workspace_if_needed(&self, app: &mut App) {
+        // A single sync may discover both a completed run and a newer active
+        // run. Schedule this independently of starting the follow job.
+        let resources = [Resource::Tree, Resource::Checkpoints];
+        if !app.workspace_dirty || resources.iter().any(|r| app.reads.contains_key(r)) {
+            return;
+        }
+        app.workspace_dirty = false;
+        for resource in resources {
+            self.fetch(app, resource, Fetch::Background);
+        }
+    }
+
     pub fn refresh(&self, app: &mut App, attach: bool) {
         use Resource::*;
         app.generation += 1;
+        app.reads.clear();
+        app.workspace_dirty = false;
         app.attach_on_refresh = attach && !app.watching();
         let generation = app.generation;
         for resource in [
@@ -44,22 +100,7 @@ impl Service {
             Tree,
             Checkpoints,
         ] {
-            let api = self.api.clone();
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                let result = match resource {
-                    Account => api.get("auth/me").await,
-                    Workspace => api.get("workspace/status").await,
-                    Ai => ai::status(&api).await,
-                    Profiles => ai::execute(&api, &AiCommand::Profiles).await,
-                    Chat => api.get("agent/chat-sessions").await,
-                    Usage => api.get("agent/chat-sessions/context-usage").await,
-                    Runs => agent::list(&api, 20).await,
-                    Tree => api.get("workspace/tree").await,
-                    Checkpoints => api.get("agent/checkpoints").await,
-                };
-                let _ = tx.send(UiMessage::Data(generation, resource, result));
-            });
+            self.fetch(app, resource, Fetch::Full);
         }
         if let Some(root) = app.mirror_dir.clone() {
             let tx = self.tx.clone();

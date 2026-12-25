@@ -1,11 +1,12 @@
 //! Pure UI state and effects. Only the runtime performs I/O.
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Instant};
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use super::{
     diff::{Diff, Preview},
     input::Composer,
+    mouse::LayoutAreas,
 };
 use crate::{
     agent::{self, Prompt},
@@ -56,7 +57,7 @@ pub enum Effect {
     Quit,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Resource {
     Account,
     Workspace,
@@ -67,6 +68,12 @@ pub enum Resource {
     Runs,
     Tree,
     Checkpoints,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    Full,
+    Background,
 }
 
 pub enum UiMessage {
@@ -100,6 +107,7 @@ pub struct Busy {
 
 #[derive(Default)]
 pub struct App {
+    pub areas: LayoutAreas,
     pub tab: Tab,
     pub typing: bool,
     pub modal: Modal,
@@ -116,6 +124,7 @@ pub struct App {
     pub history: Vec<Value>,
     // The run endpoint can finish before chat-sessions includes the new turn.
     pub recent: Vec<Value>,
+    pub live: Value,
     pub trace: Vec<Value>,
     pub chat_scroll: usize,
     pub trace_scroll: usize,
@@ -139,6 +148,8 @@ pub struct App {
     pub quit_after_stop: bool,
     pub toast: Option<(String, Instant)>,
     pub generation: u64,
+    pub reads: HashMap<Resource, Fetch>,
+    pub workspace_dirty: bool,
     pub attach_on_refresh: bool,
     pub tick: usize,
 }
@@ -241,6 +252,7 @@ impl App {
         }
         let watching = matches!(job, Job::Submit(_) | Job::Follow(_));
         if watching {
+            self.live = Value::Null;
             self.trace.clear();
             self.trace_scroll = 0;
             self.chat_scroll = 0;
@@ -256,6 +268,10 @@ impl App {
             }
             Job::Follow(id) => {
                 self.current_id = Some(id.clone());
+                if let Some(run) = self.runs.iter().find(|run| run["id"] == *id) {
+                    // The listing often includes the prompt before detail/trace arrive.
+                    self.progress(agent::snapshot(run, id));
+                }
                 "Following"
             }
             Job::Execute(Artifact::Build, _) => "Building",
@@ -277,8 +293,9 @@ impl App {
     pub fn update(&mut self, msg: UiMessage) -> Effect {
         match msg {
             UiMessage::Data(generation, resource, data) if generation == self.generation => {
+                let background = self.reads.remove(&resource) == Some(Fetch::Background);
                 match data {
-                    Ok(data) => return self.load(resource, data),
+                    Ok(data) => return self.load(resource, data, background),
                     Err(err) => self.notice(format!("{resource:?}: {err:#}")),
                 }
             }
@@ -311,6 +328,7 @@ impl App {
             UiMessage::Event(event) => self.event(event),
             UiMessage::End(result) => {
                 self.busy = None;
+                self.live = Value::Null;
                 if self.modal == Modal::Quit {
                     self.modal = Modal::None;
                 }
@@ -354,7 +372,7 @@ impl App {
         Effect::None
     }
 
-    fn load(&mut self, resource: Resource, data: Value) -> Effect {
+    fn load(&mut self, resource: Resource, data: Value, background: bool) -> Effect {
         match resource {
             Resource::Account => self.account = data,
             Resource::Workspace => self.workspace = data["workspace"].clone(),
@@ -369,13 +387,7 @@ impl App {
             Resource::Usage => self.usage = data["contextUsage"].clone(),
             Resource::Chat => {
                 self.history = array(&data["chat"]["history"]).to_vec();
-                self.recent.retain(|msg| {
-                    !self.history.iter().rev().take(4).any(|server| {
-                        server["role"] == msg["role"]
-                            && (server["runId"] == msg["runId"]
-                                || server["content"] == msg["content"])
-                    })
-                });
+                self.reconcile();
             }
             Resource::Checkpoints => {
                 self.checkpoints = array(&data["checkpoints"]).to_vec();
@@ -400,13 +412,21 @@ impl App {
             Resource::Runs => {
                 let active = agent::active(&data).ok().flatten().map(str::to_owned);
                 let selected = self.selected_id().map(str::to_owned);
+                self.workspace_dirty |= background
+                    && array(&data["runs"]).iter().any(|run| {
+                        agent::terminal(run)
+                            && !self
+                                .runs
+                                .iter()
+                                .any(|old| old["id"] == run["id"] && agent::terminal(old))
+                    });
                 self.runs = array(&data["runs"]).to_vec();
                 self.run = self
                     .runs
                     .iter()
                     .position(|r| r["id"].as_str() == selected.as_deref())
                     .unwrap_or(0);
-                if self.attach_on_refresh
+                if (self.attach_on_refresh || background)
                     && self.busy.is_none()
                     && let Some(id) = active
                 {
@@ -417,16 +437,52 @@ impl App {
         Effect::None
     }
 
+    fn remember(&mut self, role: &str, id: &Value, content: &str) {
+        let msg = json!({"role":role,"content":content,"runId":id});
+        if let Some(old) = self
+            .recent
+            .iter_mut()
+            .find(|m| m["role"] == role && m["runId"] == *id)
+        {
+            *old = msg;
+        } else {
+            self.recent.push(msg);
+        }
+        self.reconcile();
+    }
+
+    fn reconcile(&mut self) {
+        // A history refresh racing Finished can contain an older partial reply
+        // with the same run ID. Keep the final answer until history catches up.
+        self.recent.retain(|msg| !persisted(&self.history, msg));
+        self.history.retain(|item| {
+            item["role"] != "assistant"
+                || item["runId"].is_null()
+                || !self
+                    .recent
+                    .iter()
+                    .any(|m| m["role"] == "assistant" && m["runId"] == item["runId"])
+        });
+    }
+
+    fn progress(&mut self, run: Value) {
+        if (run["id"] != self.live["id"] || run["prompt"] != self.live["prompt"])
+            && let Some(prompt) = run["prompt"].as_str().filter(|s| !s.trim().is_empty())
+        {
+            self.remember("user", &run["id"], prompt);
+        }
+        self.live = run;
+    }
+
     fn event(&mut self, event: RunEvent) {
         match event {
             RunEvent::Submitted { run_id } => {
                 self.current_id = Some(run_id.clone());
                 if let Some((text, _)) = self.draft.take() {
-                    self.recent.clear();
-                    self.recent
-                        .push(json!({"role":"user","content":text,"runId":run_id}));
+                    self.progress(json!({"id":run_id,"prompt":text,"status":"created"}));
                 }
             }
+            RunEvent::RunProgress { run } => self.progress(run),
             RunEvent::StatusChanged { run_id, status } => {
                 if self.watching() {
                     self.current_id = Some(run_id);
@@ -462,17 +518,10 @@ impl App {
             }
             RunEvent::Warning(text) | RunEvent::MirrorFailed(text) => self.notice(text),
             RunEvent::Finished { run, trace } => {
+                self.live = Value::Null;
                 self.trace = array(&trace).to_vec();
-                if let Some(text) = answer(&run)
-                    && !self
-                        .history
-                        .iter()
-                        .rev()
-                        .take(2)
-                        .any(|m| m["role"] == "assistant" && m["runId"] == run["id"])
-                {
-                    self.recent
-                        .push(json!({"role":"assistant","content":text,"runId":run["id"]}));
+                if let Some(text) = answer(&run) {
+                    self.remember("assistant", &run["id"], text);
                 }
                 self.detail = Some(json!({"run":run,"trace":trace}));
                 self.detail_scroll = 0;
@@ -481,11 +530,24 @@ impl App {
     }
 }
 
+fn persisted(history: &[Value], msg: &Value) -> bool {
+    history.iter().rev().enumerate().any(|(i, server)| {
+        server["role"] == msg["role"]
+            && match (server["runId"].as_str(), msg["runId"].as_str()) {
+                (Some(a), Some(b)) => {
+                    a == b && (msg["role"] == "user" || server["content"] == msg["content"])
+                }
+                // Some older histories omit runId. Only match a recent turn by text.
+                _ => i < 4 && server["content"] == msg["content"],
+            }
+    })
+}
+
 pub fn answer(run: &Value) -> Option<&str> {
-    run["finalAnswerMarkdown"]
-        .as_str()
-        .or_else(|| run["responseMarkdown"].as_str())
-        .or_else(|| run["errorMessage"].as_str())
+    ["finalAnswerMarkdown", "responseMarkdown", "errorMessage"]
+        .into_iter()
+        .filter_map(|key| run[key].as_str())
+        .find(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]

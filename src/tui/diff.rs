@@ -54,6 +54,22 @@ pub fn read(root: &Path) -> Result<Diff> {
                 .is_ok_and(|m| m.is_dir()),
         "No mirror commit here yet. Press m to sync."
     );
+    let head = mirror::command(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("cannot check mirror HEAD")?;
+    if !head.success() {
+        return Ok(Diff {
+            lines: vec![
+                Line::from("No mirror commits yet. Press m to sync once the workspace has files.")
+                    .dark_gray(),
+            ],
+            changed: HashSet::new(),
+        });
+    }
     let files = mirror::git(
         root,
         &[
@@ -138,6 +154,23 @@ pub fn preview(root: &Path, path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unborn_head_shows_an_empty_mirror() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        mirror::git(dir.path(), &["init", "--quiet"]).unwrap();
+        let diff = read(dir.path()).unwrap();
+        assert!(diff.changed.is_empty());
+        assert_eq!(diff.lines.len(), 1);
+        assert_eq!(
+            diff.lines[0].to_string(),
+            "No mirror commits yet. Press m to sync once the workspace has files."
+        );
+        assert_eq!(
+            diff.lines[0].style.fg,
+            Some(ratatui::style::Color::DarkGray)
+        );
+    }
+
     #[test]
     fn diff_reports_the_last_commit_and_ignores_uncommitted_changes() {
         let dir = tempfile::tempdir_in("target").unwrap();

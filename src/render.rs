@@ -26,6 +26,7 @@ pub fn trace(event: &Value) {
 fn render(event: RunEvent) {
     match event {
         RunEvent::Submitted { run_id } => eprintln!("Run {run_id}"),
+        RunEvent::RunProgress { .. } => {} // The CLI prints the final answer once.
         RunEvent::TraceStep(step) => trace(&step),
         RunEvent::StatusChanged { run_id, status } => eprintln!("Run {run_id} {status}"),
         RunEvent::Stopping { run_id } => eprintln!("Stopping run {run_id}"),

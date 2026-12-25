@@ -39,6 +39,9 @@ pub enum Command {
         /// Time between active run polls in milliseconds
         #[arg(long, value_name = "MS", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         poll_ms: u64,
+        /// Seconds between idle conversation and run checks (0 disables idle sync)
+        #[arg(long, value_name = "SECS", default_value_t = 5)]
+        refresh_secs: u64,
     },
     /// Sign in and securely store the account
     Login(Login),

@@ -408,6 +408,7 @@ pub(crate) fn command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(root)
+        .env("LC_ALL", "C")
         .args([
             "--git-dir=.git",
             "--work-tree=.",

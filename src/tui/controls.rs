@@ -2,9 +2,7 @@ use crate::{
     agent::Prompt,
     cli::{AiCommand, Artifact, RunMode},
 };
-use crossterm::event::{
-    Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MouseEventKind,
-};
+use crossterm::event::{Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
 
 use super::{
     input::{self, Slash},
@@ -18,7 +16,7 @@ fn shift(index: &mut usize, delta: isize, length: usize) {
 }
 
 impl App {
-    fn switch(&mut self, tab: Tab, typing: bool) -> Effect {
+    pub(super) fn switch(&mut self, tab: Tab, typing: bool) -> Effect {
         self.tab = tab;
         self.typing = typing;
         Effect::None
@@ -34,19 +32,12 @@ impl App {
                 self.suggest();
                 Effect::None
             }
-            Event::Mouse(m) if self.modal == Modal::None => {
-                match m.kind {
-                    MouseEventKind::ScrollUp => self.scroll(-3),
-                    MouseEventKind::ScrollDown => self.scroll(3),
-                    _ => {}
-                }
-                Effect::None
-            }
+            Event::Mouse(m) => self.mouse(m),
             _ => Effect::None,
         }
     }
 
-    fn scroll(&mut self, delta: isize) {
+    pub(super) fn scroll(&mut self, delta: isize) {
         let (offset, delta) = match self.tab {
             Tab::Chat => (&mut self.chat_scroll, -delta),
             Tab::Files => (&mut self.file_scroll, delta),
@@ -126,7 +117,7 @@ impl App {
         Effect::None
     }
 
-    fn view(&mut self, key: K) -> Effect {
+    pub(super) fn view(&mut self, key: K) -> Effect {
         let delta = match key {
             K::Up | K::Char('k') => -1,
             K::Down | K::Char('j') => 1,
@@ -136,8 +127,9 @@ impl App {
             Tab::Chat => self.scroll(delta),
             Tab::Files => {
                 if delta != 0 {
+                    let previous = self.file;
                     shift(&mut self.file, delta, self.files.len());
-                    if self.preview.is_some() {
+                    if previous != self.file && self.preview.is_some() {
                         return self.preview_selected();
                     }
                 }
@@ -215,7 +207,7 @@ impl App {
         true
     }
 
-    fn compose(&mut self, key: KeyEvent) -> Effect {
+    pub(super) fn compose(&mut self, key: KeyEvent) -> Effect {
         if self.draft.is_some() {
             return Effect::None;
         }
@@ -255,6 +247,19 @@ impl App {
         Effect::None
     }
 
+    pub(super) fn open_model(&mut self) {
+        self.modal = Modal::Model;
+        self.profile = if self.ai["settings"]["managedByClass"] == true {
+            0
+        } else {
+            self.profiles
+                .iter()
+                .position(|p| p["selected"] == true)
+                .map_or(0, |i| i + 1)
+        };
+        self.set_effort();
+    }
+
     fn submit(&mut self) -> Effect {
         let text = self.composer.text.clone();
         if text.trim().is_empty() {
@@ -276,18 +281,7 @@ impl App {
                 self.composer = Default::default();
                 match command {
                     Slash::Help => self.modal = Modal::Help,
-                    Slash::Model => {
-                        self.modal = Modal::Model;
-                        self.profile = if self.ai["settings"]["managedByClass"] == true {
-                            0
-                        } else {
-                            self.profiles
-                                .iter()
-                                .position(|p| p["selected"] == true)
-                                .map_or(0, |i| i + 1)
-                        };
-                        self.set_effort();
-                    }
+                    Slash::Model => self.open_model(),
                     Slash::Compact => return self.begin(Job::Compact),
                     Slash::Attach(path) => {
                         if self.pending.attachments.len() >= 12 {
@@ -328,7 +322,7 @@ impl App {
         }
     }
 
-    fn modal_key(&mut self, key: KeyEvent) -> Effect {
+    pub(super) fn modal_key(&mut self, key: KeyEvent) -> Effect {
         let modal = std::mem::take(&mut self.modal);
         if key.code == K::Esc {
             return Effect::None;

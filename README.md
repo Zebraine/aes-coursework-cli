@@ -108,10 +108,14 @@ git -C ./course-review log -2 -p
 
 ```bash
 cw tui
-cw tui --mirror-dir ./course-review --poll-ms 1000
+cw tui --mirror-dir ./course-review --poll-ms 1000 --refresh-secs 5
 ```
 
-建议使用至少 80×24 的终端。顶部显示账号、班级、工作区状态、模型、推理强度、班级剩余配额、上下文用量和运行时长。启动时自动接续未完成的 Run，**只在有活动任务时轮询详情与 Trace**，间隔默认为 1000 毫秒。空闲时不会定时请求服务器，用 `F5` 或 `Ctrl+R` 手动刷新。交互界面要求标准输入与输出均为 TTY，脚本和 Agent 请使用相应的 `cw … --json` 命令。
+建议使用至少 80×24 的终端。顶部显示账号、班级、工作区状态、模型、推理强度、班级剩余配额、上下文用量和运行时长。交互界面要求标准输入与输出均为 TTY，脚本和 Agent 请使用相应的 `cw … --json` 命令。
+
+- **实时对话**。启动时自动接续未完成的 Run。运行期间默认每 1000 毫秒轮询详情和 Trace，对话区同步显示提示词、当前步骤、已返回的回答和最新工具摘要，每 3 秒同步已保存的对话与上下文用量。
+- **后台同步**。空闲时默认每 5 秒检查 Run 列表、对话和上下文用量。网页端或其他客户端发起任务后，界面会自动跟进；发现新完成的 Run 时也会刷新文件树和检查点。`--refresh-secs 0` 可关闭空闲同步，`F5` 或 `Ctrl+R` 仍可完整刷新。
+- **鼠标操作**。单击标签、顶部模型栏、列表行、补全项或按钮即可操作。滚轮作用于指针所在的面板，在模型和补全列表中可滚动选择。单击输入框可定位光标，支持中文宽字符和多行草稿。单击弹窗外部可取消，恢复检查点仍需明确确认。
 
 | 页面 | 操作 |
 | --- | --- |
@@ -189,7 +193,7 @@ cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
 | `cw login --email EMAIL [--url URL] [--account-id ID]` | 登录并安全保存会话（多账号时支持选择 `accountId`） |
 | `cw logout [--all]` | 退出登录，按需删除当前配置文件 |
 | `cw doctor` | 检查站点、认证、工作区、AI、活动任务和本地镜像 |
-| `cw tui [--mirror-dir DIR] [--poll-ms MS]` | 交互式终端，仅供人工操作，不支持 `--json` |
+| `cw tui [--mirror-dir DIR] [--poll-ms MS] [--refresh-secs SECS]` | 交互式终端，仅供人工操作，不支持 `--json` |
 | `cw ai [status]` | 查看生效的模型、推理强度、班级策略及每日配额 |
 | `cw ai profiles` | 列出个人配置及选中状态，密钥仅显示掩码 |
 | `cw ai use PROFILE_ID` 或 `cw ai use --class` | 选择个人配置或班级提供的 AI 服务 |

@@ -1,16 +1,20 @@
+use crossterm::event::KeyCode as K;
 use ratatui::{
     Frame,
     layout::{
         Constraint::{Length, Min, Percentage},
         Layout, Rect,
     },
-    style::{Color, Style, Stylize},
+    style::{Color, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
 
-use super::state::{App, Modal, Tab, answer};
+use super::{
+    mouse::{LayoutAreas, Target},
+    state::{App, Modal, Tab, answer},
+};
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
@@ -41,7 +45,31 @@ fn panel(f: &mut Frame, area: Rect, title: impl Into<String>, active: bool) -> R
     inner
 }
 
-fn header(f: &mut Frame, app: &App, area: Rect) {
+fn row(area: Rect, index: usize) -> Rect {
+    if index >= area.height as usize {
+        return Rect::default();
+    }
+    Rect::new(area.x, area.y + index as u16, area.width, 1)
+}
+
+/// Paint and register each button together. A clipped label never leaves
+/// an invisible action on the next row or in the next pane.
+fn buttons(f: &mut Frame, areas: &mut LayoutAreas, mut bar: Rect, actions: &[(&str, Target)]) {
+    for &(label, target) in actions {
+        let span = label.cyan().on_dark_gray().bold();
+        let width = span.width() as u16;
+        if width > bar.width || bar.height == 0 {
+            continue;
+        }
+        let rect = Rect::new(bar.x, bar.y, width, 1);
+        f.render_widget(span, rect);
+        areas.add(rect, target);
+        bar.x = bar.x.saturating_add(width + 1);
+        bar.width = bar.width.saturating_sub(width + 1);
+    }
+}
+
+fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let [account, provider, tabs] = Layout::vertical([Length(1); 3]).areas(area);
     let user = &app.account;
     let class = [
@@ -97,21 +125,24 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         ai.push(format!(" · {} left", count(remaining)).yellow());
     }
     f.render_widget(Line::from(ai), left);
+    app.areas.add(left, Target::Model);
     f.render_widget(ctx.cyan(), right);
-    let mut items = vec![];
+    let mut x = tabs.x;
     for (tab, name) in [
         (Tab::Chat, " F1  Chat & Trace "),
         (Tab::Files, " F2  Diff & Files "),
         (Tab::Runs, " F3  Runs & Checkpoints "),
     ] {
-        items.push(if app.tab == tab {
+        let label = if app.tab == tab {
             name.black().on_cyan().bold()
         } else {
             name.gray()
-        });
-        items.push(" ".into());
+        };
+        let rect = Rect::new(x, tabs.y, label.width() as u16, 1).intersection(tabs);
+        f.render_widget(label, rect);
+        app.areas.add(rect, Target::Tab(tab));
+        x = rect.right() + 1;
     }
-    f.render_widget(Line::from(items), tabs);
 }
 
 fn markdown<'a>(out: &mut Vec<Line<'a>>, body: &'a str) {
@@ -170,12 +201,67 @@ fn paragraph(f: &mut Frame, area: Rect, lines: Vec<Line<'_>>, scroll: &mut usize
     f.render_widget(view.scroll((offset.min(u16::MAX as usize) as u16, 0)), area);
 }
 
+fn live_message<'a>(
+    lines: &mut Vec<Line<'a>>,
+    run: &'a Value,
+    trace: &'a [Value],
+    persisted: Option<&'a str>,
+) {
+    let status = run["status"].as_str().unwrap_or("starting");
+    let step = run["currentStep"].as_str().filter(|s| !s.is_empty());
+    let label = if crate::agent::terminal(run) {
+        status.to_owned()
+    } else {
+        format!(
+            "running · {status}{}",
+            step.map(|s| format!(" / {s}")).unwrap_or_default()
+        )
+    };
+    lines.push(Line::from(format!("Courseworks ({label})")).green().bold());
+    let body = answer(run).or(persisted);
+    if let Some(body) = body {
+        markdown(lines, body);
+    }
+    if let Some(last) = trace.last() {
+        let latest = trace.iter().rev().find_map(|step| {
+            [
+                "errorMarkdown",
+                "outputSummaryMarkdown",
+                "inputSummaryMarkdown",
+            ]
+            .into_iter()
+            .filter_map(|key| step[key].as_str())
+            .find(|s| !s.trim().is_empty())
+            .map(|s| (step, s))
+        });
+        let name = text(&latest.map_or(last, |(step, _)| step)["stepName"]);
+        let mut row = vec![format!("› {name}").cyan()];
+        if let Some((_, summary)) = latest.filter(|(_, s)| Some(*s) != body) {
+            // Keep long tool output in Trace, leaving room for the answer.
+            let first = summary.lines().find(|s| !s.trim().is_empty()).unwrap_or("");
+            let short = first.trim().trim_start_matches('#').trim();
+            let limit = short.floor_char_boundary(120);
+            row.push(
+                format!(
+                    " · {}{}",
+                    &short[..limit],
+                    if short.len() > limit { "…" } else { "" }
+                )
+                .gray(),
+            );
+        }
+        lines.push(Line::from(row));
+    }
+}
+
 fn timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let [chat, trace] = if area.width >= 110 {
         Layout::horizontal([Percentage(65), Percentage(35)]).areas(area)
     } else {
         Layout::vertical([Percentage(60), Percentage(40)]).areas(area)
     };
+    app.areas.add(chat, Target::Chat);
+    app.areas.add(trace, Target::Trace);
     let chat = panel(f, chat, "Conversation", !app.typing);
     let trace = panel(
         f,
@@ -187,6 +273,8 @@ fn timeline(f: &mut Frame, app: &mut App, area: Rect) {
     // A history entry always occupies at least two rows. Avoid formatting the
     // whole session when the user is following the tail.
     let take = app.chat_scroll + chat.height as usize + 2;
+    let mut stored = None;
+    let live = app.watching() && !app.live.is_null();
     for item in app
         .history
         .iter()
@@ -194,6 +282,17 @@ fn timeline(f: &mut Frame, app: &mut App, area: Rect) {
         .skip((app.history.len() + app.recent.len()).saturating_sub(take))
     {
         let user = item["role"] == "user";
+        if live
+            && !user
+            && (item["runId"] == app.live["id"]
+                || (item["runId"].is_null()
+                    && item["content"]
+                        .as_str()
+                        .is_some_and(|s| Some(s) == answer(&app.live))))
+        {
+            stored = item["content"].as_str();
+            continue;
+        }
         lines.push(Line::from(if user {
             "You".cyan().bold()
         } else {
@@ -201,6 +300,13 @@ fn timeline(f: &mut Frame, app: &mut App, area: Rect) {
         }));
         markdown(&mut lines, text(&item["content"]));
         lines.push(Line::default());
+    }
+    if let Some((prompt, _)) = &app.draft {
+        lines.push(Line::from("You").cyan().bold());
+        markdown(&mut lines, prompt);
+        lines.push(Line::from("Courseworks (submitting…)").green().bold());
+    } else if live {
+        live_message(&mut lines, &app.live, &app.trace, stored);
     }
     if lines.is_empty() {
         lines.push(
@@ -261,6 +367,8 @@ fn chat(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let input = panel(f, editor, title, app.typing);
     let skip = (row + 1).saturating_sub(input.height as usize);
+    app.areas.add(editor, Target::Prompt);
+    app.areas.add(input, Target::Input(skip));
     for (i, s) in lines
         .iter()
         .skip(skip)
@@ -284,12 +392,20 @@ fn chat(f: &mut Frame, app: &mut App, area: Rect) {
             );
             f.render_widget(Clear, popup);
             let inner = panel(f, popup, "@ Files · ↑↓ select · Tab add", true);
+            app.areas.add(popup, Target::Suggestions);
+            let offset = (app.composer.choice + 1).saturating_sub(inner.height as usize);
             let lines: Vec<_> = app
                 .composer
                 .matches
                 .iter()
                 .enumerate()
-                .map(|(i, s)| highlighted(Line::from(s.as_str()), i == app.composer.choice))
+                .skip(offset)
+                .take(inner.height as usize)
+                .map(|(i, s)| {
+                    app.areas
+                        .add(self::row(inner, i - offset), Target::Suggestion(i));
+                    highlighted(Line::from(s.as_str()), i == app.composer.choice)
+                })
                 .collect();
             f.render_widget(Paragraph::new(lines), inner);
         }
@@ -303,8 +419,11 @@ fn window(index: usize, area: Rect) -> std::ops::Range<usize> {
 
 fn files(f: &mut Frame, app: &mut App, area: Rect) {
     let [tree, viewer] = Layout::horizontal([Percentage(34), Percentage(66)]).areas(area);
+    app.areas.add(tree, Target::Files);
+    app.areas.add(viewer, Target::Viewer);
     let tree = panel(f, tree, format!("Files · {}", app.files.len()), true);
     let mut paths = vec![];
+    let mut file_rows = vec![];
     let mut previous = "";
     let mut selected = 0;
     for i in window(app.file, tree) {
@@ -332,9 +451,15 @@ fn files(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Line::from(name)
         };
+        file_rows.push((paths.len(), i));
         paths.push(highlighted(line, i == app.file));
     }
     let offset = (selected + 1).saturating_sub(tree.height as usize);
+    for (n, i) in file_rows {
+        if n >= offset {
+            app.areas.add(row(tree, n - offset), Target::File(i));
+        }
+    }
     f.render_widget(Paragraph::new(paths).scroll((offset as u16, 0)), tree);
     if let Some(preview) = &app.preview {
         let path = app.files.get(app.file).map_or("", String::as_str);
@@ -383,6 +508,8 @@ fn files(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn runs(f: &mut Frame, app: &mut App, area: Rect) {
     let [list, detail] = Layout::horizontal([Percentage(45), Percentage(55)]).areas(area);
+    app.areas.add(list, Target::List);
+    app.areas.add(detail, Target::Detail);
     let checks = app.show_checkpoints;
     let title = if checks {
         "Checkpoints · R restore"
@@ -390,6 +517,16 @@ fn runs(f: &mut Frame, app: &mut App, area: Rect) {
         "Runs · Enter inspect"
     };
     let list = panel(f, list, title, true);
+    let [toggle, list] = Layout::vertical([Length(1), Min(1)]).areas(list);
+    buttons(
+        f,
+        &mut app.areas,
+        toggle,
+        &[
+            ("[r] Runs", Target::View(K::Char('r'))),
+            ("[c] Checkpoints", Target::View(K::Char('c'))),
+        ],
+    );
     let (entries, selected) = if checks {
         (&app.checkpoints, app.checkpoint)
     } else {
@@ -404,6 +541,15 @@ fn runs(f: &mut Frame, app: &mut App, area: Rect) {
         let Some(v) = entries.get(i) else {
             break;
         };
+        let hit = Rect::new(list.x, list.y + lines.len() as u16, list.width, 3).intersection(list);
+        app.areas.add(
+            hit,
+            if checks {
+                Target::Checkpoint(i)
+            } else {
+                Target::Run(i)
+            },
+        );
         let id = text(&v["id"]);
         let status = text(&v["status"]);
         let info = if checks {
@@ -484,11 +630,94 @@ const HELP: &[&str] = &[
     "All file views are read-only. /new is blocked to protect .eva_history.",
 ];
 
-fn modal(f: &mut Frame, app: &App, area: Rect) {
+fn model(f: &mut Frame, app: &mut App, area: Rect) {
+    let settings = &app.ai["settings"];
+    let provider = &app.ai["classProvider"]["assignment"];
+    let [title, hint, list, effort, actions] =
+        Layout::vertical([Length(1), Length(1), Min(1), Length(1), Length(1)]).areas(area);
+    f.render_widget(
+        format!(
+            "Active   {} · {}",
+            text(&settings["model"]),
+            text(&settings["reasoningEffort"])
+        )
+        .cyan(),
+        title,
+    );
+    f.render_widget("↑↓ choose · Enter select · class row tests active AI", hint);
+    let start = (app.profile + 1).saturating_sub(list.height as usize);
+    for i in (start..=app.profiles.len()).take(list.height as usize) {
+        let (active, name) = if i == 0 {
+            (
+                settings["managedByClass"] == true,
+                format!(
+                    "Class · {}{}",
+                    text(&provider["profileName"]),
+                    if provider["enforced"] == true {
+                        " (enforced)"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        } else {
+            let v = &app.profiles[i - 1];
+            (
+                settings["managedByClass"] != true && v["selected"] == true,
+                format!(
+                    "{} · {} · {}",
+                    text(&v["name"]),
+                    text(&v["model"]),
+                    text(&v["level"])
+                ),
+            )
+        };
+        let mark = if active { "●" } else { " " };
+        let rect = row(list, i - start);
+        f.render_widget(
+            highlighted(Line::from(format!("{mark} {name}")), i == app.profile),
+            rect,
+        );
+        app.areas.add(rect, Target::Profile(i));
+    }
+    let mut x = effort.x;
+    let levels = app
+        .efforts()
+        .into_iter()
+        .map(|s| format!(" {s} "))
+        .collect::<Vec<_>>();
+    for (i, level) in levels.into_iter().enumerate() {
+        let label = Span::from(level);
+        let rect = Rect::new(x, effort.y, label.width() as u16, 1).intersection(effort);
+        f.render_widget(
+            if i == app.effort {
+                label.black().on_cyan()
+            } else {
+                label
+            },
+            rect,
+        );
+        app.areas.add(rect, Target::Effort(i));
+        x = rect.right();
+    }
+    buttons(
+        f,
+        &mut app.areas,
+        actions,
+        &[
+            ("[Enter] Select", Target::ModalKey(K::Enter)),
+            ("[t] Test", Target::ModalKey(K::Char('t'))),
+            ("[e] Apply effort", Target::ModalKey(K::Char('e'))),
+            ("[Esc] Close", Target::ModalKey(K::Esc)),
+        ],
+    );
+}
+
+fn modal(f: &mut Frame, app: &mut App, area: Rect) {
     let (title, height) = match &app.modal {
         Modal::None => return,
-        Modal::Help => ("Help · Esc close", HELP.len() as u16 + 2),
-        Modal::Model => ("AI model & effort · Esc close", 16),
+        Modal::Help => ("Help", HELP.len() as u16 + 3),
+        Modal::Model => ("AI model & effort", 16),
         Modal::Restore(_) => ("Confirm checkpoint restore", 8),
         Modal::Quit => ("Active run · quit?", 6),
         Modal::Analyze(_) => ("Analyze latest artifact", 6),
@@ -502,100 +731,98 @@ fn modal(f: &mut Frame, app: &App, area: Rect) {
         height,
     );
     f.render_widget(Clear, popup);
+    // No underlying controls are reachable, even under whitespace in a dialog.
+    app.areas.reset();
+    app.areas.add(popup, Target::Modal);
     let inner = panel(f, popup, title, true);
-    let lines: Vec<Line> = match &app.modal {
+    let [body, bar] = Layout::vertical([Min(1), Length(1)]).areas(inner);
+    let cancel = ("[Esc] Cancel", Target::ModalKey(K::Esc));
+    let actions = match &app.modal {
         Modal::None => return,
-        Modal::Help => HELP.iter().map(|s| Line::from(*s)).collect(),
-        Modal::Quit => vec![
-            "Leave this run on Courseworks or request a stop?".into(),
-            "".into(),
-            "[d] Detach & quit    [s] Stop run & quit    [Esc] Cancel"
-                .yellow()
-                .into(),
-        ],
-        Modal::Restore(id) => vec![
-            "Restore this checkpoint on Courseworks?".into(),
-            Line::from(id.as_str()).bold(),
-            "This replaces current server files and refreshes the configured mirror."
-                .yellow()
-                .into(),
-            "".into(),
-            "[y] Restore    [N] Cancel".bold().into(),
-        ],
-        Modal::Analyze(id) => vec![
-            Line::from(id.as_str()),
-            "".into(),
-            "[b] Build    [s] QEMU smoke    [Esc] Cancel".cyan().into(),
-        ],
-        Modal::Model => {
-            let settings = &app.ai["settings"];
-            let provider = &app.ai["classProvider"]["assignment"];
-            let mut lines = vec![
-                Line::from(format!(
-                    "Active   {} · {}",
-                    text(&settings["model"]),
-                    text(&settings["reasoningEffort"])
-                ))
-                .cyan(),
-                "↑↓ choose · Enter select · t test profile (class row tests active AI)".into(),
-            ];
-            let n = inner.height.saturating_sub(5) as usize;
-            let start = (app.profile + 1).saturating_sub(n);
-            for i in (start..=app.profiles.len()).take(n) {
-                let (selected, name) = if i == 0 {
-                    (
-                        settings["managedByClass"] == true,
-                        format!(
-                            "Class · {}{}",
-                            text(&provider["profileName"]),
-                            if provider["enforced"] == true {
-                                " (enforced)"
-                            } else {
-                                ""
-                            }
-                        ),
-                    )
-                } else {
-                    let v = &app.profiles[i - 1];
-                    (
-                        settings["managedByClass"] != true && v["selected"] == true,
-                        format!(
-                            "{} · {} · {}",
-                            text(&v["name"]),
-                            text(&v["model"]),
-                            text(&v["level"])
-                        ),
-                    )
-                };
-                let mark = if selected { "●" } else { " " };
-                lines.push(highlighted(
-                    Line::from(format!("{mark} {name}")),
-                    app.profile == i,
-                ));
-            }
-            lines.push(Line::default());
-            lines.push("← → effort · e apply to active personal profile".into());
-            lines.push(Line::from(
-                app.efforts()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let label = Span::from(format!(" {s} "));
-                        if i == app.effort {
-                            label.black().on_cyan()
-                        } else {
-                            label
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            lines
+        Modal::Help => {
+            f.render_widget(
+                Paragraph::new(HELP.iter().copied().map(Line::from).collect::<Vec<_>>()),
+                body,
+            );
+            vec![("[Esc] Close", Target::ModalKey(K::Esc))]
         }
+        Modal::Quit => {
+            f.render_widget(
+                Paragraph::new("Leave this run on Courseworks or request a stop?")
+                    .wrap(Wrap { trim: true }),
+                body,
+            );
+            vec![
+                ("[d] Detach & quit", Target::ModalKey(K::Char('d'))),
+                ("[s] Stop & quit", Target::ModalKey(K::Char('s'))),
+                cancel,
+            ]
+        }
+        Modal::Restore(id) => {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from("Restore this checkpoint on Courseworks?"),
+                    Line::from(id.as_str()).bold(),
+                    Line::from(
+                        "This replaces current server files and refreshes the configured mirror.",
+                    )
+                    .yellow(),
+                ])
+                .wrap(Wrap { trim: false }),
+                body,
+            );
+            vec![
+                ("[y] Restore", Target::ModalKey(K::Char('y'))),
+                ("[N] Cancel", Target::ModalKey(K::Esc)),
+            ]
+        }
+        Modal::Analyze(id) => {
+            f.render_widget(Line::from(id.as_str()), body);
+            vec![
+                ("[b] Build", Target::ModalKey(K::Char('b'))),
+                ("[s] QEMU smoke", Target::ModalKey(K::Char('s'))),
+                cancel,
+            ]
+        }
+        Modal::Model => return model(f, app, inner),
     };
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    buttons(f, &mut app.areas, bar, &actions);
+}
+
+fn footer(f: &mut Frame, app: &mut App, area: Rect) {
+    let mut actions = match app.tab {
+        Tab::Chat => {
+            let mut chat = vec![
+                ("[Ctrl+L] Shell", Target::Shell),
+                ("[Ctrl+E] Editor", Target::Edit),
+            ];
+            if app.watching() {
+                chat.push(("[Stop]", Target::Stop));
+            }
+            chat
+        }
+        Tab::Files => vec![
+            ("[d] Diff/Preview", Target::View(K::Char('d'))),
+            ("[a] +Context", Target::View(K::Char('a'))),
+            ("[m] Mirror", Target::View(K::Char('m'))),
+        ],
+        Tab::Runs if app.show_checkpoints => vec![("[R] Restore", Target::View(K::Char('R')))],
+        Tab::Runs => vec![
+            ("[b] Build", Target::View(K::Char('b'))),
+            ("[s] Smoke", Target::View(K::Char('s'))),
+            ("[A] Analyze", Target::View(K::Char('A'))),
+        ],
+    };
+    actions.extend([
+        ("[?] Help", Target::Help),
+        ("[F5] Refresh", Target::Refresh),
+        ("[Ctrl+Q] Quit", Target::Quit),
+    ]);
+    buttons(f, &mut app.areas, area, &actions);
 }
 
 pub fn render(f: &mut Frame, app: &mut App) {
+    app.areas.reset();
     let area = f.area();
     if area.width < 50 || area.height < 16 {
         f.render_widget(
@@ -605,118 +832,32 @@ pub fn render(f: &mut Frame, app: &mut App) {
         );
         return;
     }
-    let [top, body, footer] = Layout::vertical([Length(3), Min(1), Length(1)]).areas(area);
+    let [top, body, notice, bar] = Layout::vertical([
+        Length(3),
+        Min(1),
+        Length(u16::from(app.toast.is_some())),
+        Length(1),
+    ])
+    .areas(area);
     header(f, app, top);
     match app.tab {
         Tab::Chat => chat(f, app, body),
         Tab::Files => files(f, app, body),
         Tab::Runs => runs(f, app, body),
     }
+    if let Some((message, _)) = &app.toast {
+        f.render_widget(
+            Line::from(format!(" {message}")).black().on_yellow(),
+            notice,
+        );
+    }
+    footer(f, app, bar);
     modal(
         f,
         app,
         Rect {
-            height: area.height - 1,
+            height: area.height - 2,
             ..area
         },
     );
-    let hint = match app.tab {
-        Tab::Chat if app.typing => {
-            " Esc view · F1 help · Ctrl+E editor · Ctrl+L shell · F5 refresh · Ctrl+Q quit"
-        }
-        Tab::Chat => " i compose · j/k scroll · Tab switch · ? help · F5 refresh · Ctrl+Q quit",
-        Tab::Files => {
-            " ↑↓ move · d diff/file · a context · m mirror · PgUp/Dn scroll · i chat · ? help"
-        }
-        Tab::Runs if app.show_checkpoints => " ↑↓ move · R restore · r runs · i chat · ? help",
-        Tab::Runs => {
-            " r runs · c checkpoints · Enter detail · b build · s smoke · A analyze · ? help"
-        }
-    };
-    let bar = match &app.toast {
-        Some((message, _)) => {
-            Line::from(format!(" {message}")).style(Style::new().black().on_yellow())
-        }
-        None => Line::from(hint).gray(),
-    };
-    f.render_widget(bar, footer);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-    use serde_json::json;
-
-    fn screen(app: &mut App, width: u16, height: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let frame = term.draw(|f| render(f, app)).unwrap();
-        frame
-            .buffer
-            .content()
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn wide_standard_and_small_layouts() {
-        let mut app = App::new(None);
-        app.history = vec![
-            json!({"role":"user","content":"看一看"}),
-            json!({"role":"assistant","content":"# Test\n> quote\n- item\n```\nlet x=1;\n```"}),
-        ];
-        app.trace = vec![
-            json!({"stepStatus":"success","stepName":"compile","outputSummaryMarkdown":"passed"}),
-        ];
-        app.ai = json!({"settings":{"model":"model-a","reasoningEffort":"low"},"classProvider":{"assignment":{"profileName":"Course AI","quotaStatus":{"remainingTokens":12000}}}});
-        app.usage = json!({"tokens":54000,"contextWindow":128000,"percent":42.1875});
-        app.runs = vec![json!({"id":"run-one","status":"completed","prompt":"test"})];
-        app.files = vec!["src/main.c".into()];
-        app.profiles = vec![json!({"name":"Personal"})];
-        app.composer.insert("draft 中文");
-        for (w, h) in [(120, 36), (80, 24)] {
-            app.modal = Modal::None;
-            app.tab = Tab::Chat;
-            let chat = screen(&mut app, w, h);
-            for label in [
-                "Conversation",
-                "Trace ·",
-                "compile",
-                "draft",
-                "model-a",
-                "Ctx 42%",
-                "12k left",
-            ] {
-                assert!(chat.contains(label), "missing {label}\n{chat}");
-            }
-            let split = chat
-                .lines()
-                .any(|l| l.contains("Conversation") && l.contains("Trace ·"));
-            assert_eq!(split, w >= 110);
-            app.tab = Tab::Files;
-            let files = screen(&mut app, w, h);
-            assert!(
-                files.contains("Mirror Git Diff")
-                    && files.contains("src/")
-                    && files.contains("main.c")
-            );
-            app.tab = Tab::Runs;
-            let runs = screen(&mut app, w, h);
-            assert!(runs.contains("run-one") && runs.contains("Run detail"));
-            for (modal, label) in [
-                (Modal::Help, "/unselect"),
-                (Modal::Model, "Course AI"),
-                (Modal::Restore("cp1".into()), "[y] Restore"),
-                (Modal::Quit, "Detach & quit"),
-                (Modal::Analyze("run-one".into()), "QEMU smoke"),
-            ] {
-                app.modal = modal;
-                let view = screen(&mut app, w, h);
-                assert!(view.contains(label), "{view}");
-            }
-        }
-        assert!(screen(&mut app, 30, 8).contains("Resize"));
-    }
 }

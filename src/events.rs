@@ -10,6 +10,7 @@ use crate::mirror::Report as MirrorReport;
 #[derive(Debug)]
 pub enum RunEvent {
     Submitted { run_id: String },
+    RunProgress { run: Value },
     TraceStep(Value),
     StatusChanged { run_id: String, status: String },
     Stopping { run_id: String },

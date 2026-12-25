@@ -117,38 +117,59 @@ impl Composer {
         }
     }
 
-    /// Wrap on grapheme boundaries and reserve a cell for a cursor after the last glyph.
-    pub fn layout(&self, width: usize) -> (Vec<String>, usize, usize) {
-        let width = width.max(1);
-        let mut lines = vec![String::new()];
-        let mut col = 0;
-        let mut cursor = (0, 0);
-        for (i, glyph) in self
-            .text
+    // Layout, keyboard cursor and mouse hit-testing share exactly the same
+    // grapheme boundaries, tab expansion and soft wrapping.
+    fn cells(&self, width: usize) -> impl Iterator<Item = (usize, usize, usize, &str)> {
+        let (mut row, mut col) = (0, 0);
+        self.text
             .grapheme_indices(true)
             .chain([(self.text.len(), "")])
-        {
-            let glyph = if glyph == "\t" { "    " } else { glyph };
-            let cells = glyph.width();
-            let wrapped = col >= width || (col > 0 && col + cells > width);
-            if wrapped {
+            .map(move |(i, glyph)| {
+                let glyph = if glyph == "\t" { "    " } else { glyph };
+                let cells = glyph.width();
+                let wrapped = col >= width.max(1) || (col > 0 && col + cells > width);
+                if wrapped {
+                    row += 1;
+                    col = 0;
+                }
+                let point = (i, row, col, glyph);
+                if glyph == "\n" {
+                    if !wrapped {
+                        row += 1;
+                    }
+                    col = 0;
+                } else {
+                    col += cells;
+                }
+                point
+            })
+    }
+
+    /// Reserve a cell for a cursor after the last glyph.
+    pub fn layout(&self, width: usize) -> (Vec<String>, usize, usize) {
+        let mut lines = Vec::new();
+        let mut cursor = (0, 0);
+        for (i, row, col, glyph) in self.cells(width) {
+            if row == lines.len() {
                 lines.push(String::new());
-                col = 0;
             }
             if i == self.cursor {
-                cursor = (lines.len() - 1, col);
+                cursor = (row, col);
             }
-            if glyph == "\n" {
-                if !wrapped {
-                    lines.push(String::new());
-                }
-                col = 0;
-            } else {
-                lines.last_mut().unwrap().push_str(glyph);
-                col += cells;
+            if glyph != "\n" {
+                lines[row].push_str(glyph);
             }
         }
         (lines, cursor.0, cursor.1)
+    }
+
+    pub fn place(&mut self, width: usize, row: usize, col: usize) {
+        let offset = self
+            .cells(width)
+            .take_while(|&(_, y, x, _)| (y, x) <= (row, col))
+            .last()
+            .map_or(0, |(i, _, _, _)| i);
+        self.cursor = offset;
     }
 
     fn query(&self) -> Option<&str> {
@@ -253,6 +274,24 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn placement_tracks_graphemes_tabs_newlines_and_soft_wraps() {
+        let mut input = Composer::default();
+        input.insert("中文e\u{301}\n\t字");
+        input.place(4, 0, 1);
+        assert_eq!(input.cursor, 0);
+        input.place(4, 0, 2);
+        assert_eq!(&input.text[..input.cursor], "中");
+        input.place(4, 1, 3);
+        assert_eq!(&input.text[..input.cursor], "中文e\u{301}");
+        input.place(4, 2, 3);
+        assert_eq!(&input.text[..input.cursor], "中文e\u{301}\n");
+        input.place(4, 3, 0);
+        assert_eq!(&input.text[input.cursor..], "字");
+        input.place(4, 3, 3);
+        assert_eq!(input.cursor, input.text.len());
     }
 
     #[test]
