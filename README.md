@@ -10,7 +10,8 @@
 
 - **100% 保留服务端评分过程**：通过 `POST /api/agent/runs`、`build`、`qemu-smoke` 等官方接口驱动线上 Harness，所有变更都带有真实的 `runId`、`TraceEvent`、`BuildRun` 与 `QemuSmokeRun` 记录。
 - **单向只读 Git 镜像（`cw mirror`）**：将远端工作区安全解压到本地并按次自动 `git commit`，随时用本地 IDE / `git diff` / `git log` 审查每一轮修改，杜绝覆盖远端或破坏评分历史。
-- **Agent / Orca 友好**：全部 18 个子命令支持 `--json`（结果严格输出到 `stdout`，进度与日志输出到 `stderr`），并附带即装即用的 [SKILL.md](SKILL.md)。
+- **Agent / Orca 友好**。全部 23 个顶层命令均支持 `--json`，结果写入 `stdout`，进度与日志写入 `stderr`。配套 [SKILL.md](SKILL.md) 说明了如何安全跟进已有任务并验证结果。
+- **断线续看与故障分析**。用 `cw follow` 继续查看同一 Run 的执行过程，用 `cw analyze` 分析已有的构建或 QEMU 输出。`cw doctor` 可检查启动条件和班级 AI 配额。
 - **流畅的远程终端与原生 VNC**：`cw shell`、`cw lab-exec`、`cw vnc-proxy` 原生接入 OS Lab WebSocket，自动维护 `presence` 心跳并在退出时释放容器。
 - **现代 TLS 兼容性**：内置 `rustls` + `aws-lc-rs`，支持 HTTP/2、系统根证书与 TLS 1.3 后量子密钥交换（`X25519MLKEM768`），兼容各类现代 HTTPS 反代与代理链路。
 
@@ -80,6 +81,8 @@ cw login --url https://courseworks.example.edu --email student@courseworks.examp
 # 2. 查看当前账号与工作区状态（首次使用可加 --init-workspace）
 cw whoami
 cw whoami --init-workspace
+cw doctor
+cw ai status
 
 # 3. 拉取一份本地只读 Git 镜像（后续 cw run 结束后会自动刷新并 commit）
 cw mirror --dir ./course-review
@@ -137,6 +140,8 @@ cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
 
 `cw login` 仅保存服务器地址、JWT、账号元信息和镜像路径，**绝不保存明文密码**；在 Unix 系统上使用原子写入并将文件权限设为 `0600`。支持交互隐藏输入密码或通过 `--password-stdin` 传入。
 
+`cw logout` 尝试通知服务端退出登录，并清除当前配置中的令牌、账号资料与 `last_run_id`，保留站点地址和镜像路径。即使令牌已过期或服务器不可达，也会清理本地登录信息并发出警告。`--json` 返回 `server_logout`、`local_cleared`、`config_removed` 和 `warning`。`cw logout --all` 会删除当前配置文件，保留本地镜像。命令无法清除父进程里的 `CW_TOKEN`，使用临时凭据时请留意配置隔离。
+
 ---
 
 ## 子命令速查
@@ -144,13 +149,23 @@ cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
 | 命令 | 说明 |
 | --- | --- |
 | `cw login --email EMAIL [--url URL] [--account-id ID]` | 登录并安全保存会话（多账号时支持选择 `accountId`） |
+| `cw logout [--all]` | 退出登录，按需删除当前配置文件 |
+| `cw doctor` | 检查站点、认证、工作区、AI、活动任务和本地镜像 |
+| `cw ai [status]` | 查看生效的模型、推理强度、班级策略及每日配额 |
+| `cw ai profiles` | 列出个人配置及选中状态，密钥仅显示掩码 |
+| `cw ai use PROFILE_ID` 或 `cw ai use --class` | 选择个人配置或班级提供的 AI 服务 |
+| `cw ai effort LEVEL` | 调整当前个人配置的推理强度 |
+| `cw ai test [--profile PROFILE_ID]` | 测试服务端访问 AI 服务的连通性并显示耗时 |
 | `cw whoami [--init-workspace]` | 查看当前账号与工作区状态，可选初始化工作区 |
 | `cw run [PROMPT \| --file PATH \| --stdin]` | 提交线上 Agent 任务并实时流式跟踪 Trace，结束后自动同步镜像 |
+| `cw follow [RUN_ID] [--detach-on-interrupt]` | 跟进已有任务，输出与 `cw run` 相同的最终结果 |
 | `cw runs [--limit N]` | 列出最近的运行记录（服务端最多返回 20 条，按最新排序） |
 | `cw trace [RUN_ID]` | 查看指定 Run（默认最近一次）的详情与完整工具调用 Trace |
 | `cw stop [RUN_ID]` | 请求服务端中止正在运行的任务（`cw run` 中按 `Ctrl+C` 也会自动调用） |
 | `cw build [RUN_ID]` | 对指定 Run 触发服务端构建（失败返回非零退出码） |
 | `cw smoke [RUN_ID]` | 对指定 Run 触发服务端 QEMU 冒烟测试（失败返回非零退出码） |
+| `cw analyze build [ARTIFACT_ID] [--run RUN_ID]` | 调用服务端 AI 分析已有的构建日志 |
+| `cw analyze smoke [ARTIFACT_ID] [--run RUN_ID]` | 调用服务端 AI 分析已有的 QEMU 冒烟输出 |
 | `cw context` | 查看当前会话历史、上下文窗口占用与课程任务进度 |
 | `cw compact` | 触发服务端会话上下文压缩（上下文接近上限时使用） |
 | `cw checkpoints` | 列出服务端可用的工作区检查点 |
@@ -161,6 +176,37 @@ cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
 | `cw shell` | 打开交互式 OS Lab Bash 终端（支持 raw mode 与窗口自适应，`exit` 或 `Ctrl+C` 退出） |
 | `cw lab-exec <CMD> [--timeout 60]` | 在临时 OS Lab 容器中非交互执行一条 Bash 命令并透传真实退出码 |
 | `cw vnc-proxy [--bind 127.0.0.1] [--port 5900] [--session-id ID]` | 将本地 TCP 端口转发到 OS Lab 二进制 VNC WebSocket，供原生 VNC 客户端连接 |
+
+### 检查运行环境与 AI 配置
+
+`cw doctor --json` 返回 `ok` 和 `checks` 数组，每项均有 `name`、`status`（`pass`、`warn` 或 `fail`）和 `detail`。`server_health` 不发送令牌，并记录请求耗时 `latency_ms`。仅当 `server_health`、`auth`、`workspace`、`ai_provider` 全部为 `pass` 时退出码为 0。班级当日剩余配额不超过上限的 10% 时，`ai_provider` 显示 `warn` 并返回非零退出码。`active_run` 与 `mirror` 的警告不影响退出码。检查不会初始化工作区、修改文件或发起 AI 请求测试。
+
+```bash
+cw ai --json
+cw ai profiles
+cw ai use "$profile_id"
+cw ai effort high
+cw ai test --profile "$profile_id"
+```
+
+`cw ai` 等同于 `cw ai status`。JSON 中的 `settings` 展示生效模型、`reasoningEffortOptions`、上下文窗口与脱敏密钥。`classProvider.assignment` 下的 `enforced` 表示是否强制使用班级服务，`quotaStatus` 记录当日已用、上限、剩余量和日期。没有班级配置或配额时，相应值可能为 `null`。
+
+`cw ai effort` 接受 `default`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。当前 AES 的读接口返回实际生效的服务，写接口只更新个人配置。班级服务生效时，CLI 会拒绝将其地址写入个人配置。该版本 AES 会把除 `low`、`high` 以外的请求保存为 `medium`，再按模型能力调整，以服务端返回值为准。`cw ai test` 不带参数时，当前 AES 测试选中的个人配置，可能无法测试班级服务。`latencyMs` 为 CLI 测得的往返耗时。
+
+### 精确选区、断线续看与分析
+
+```bash
+cw run '检查这段初始化逻辑。' --selection src/main.c:10-45
+cw follow --detach-on-interrupt --poll-ms 1000
+cw follow "$run_id" --no-mirror --json
+cw analyze build --run "$run_id"
+cw analyze smoke "$smoke_artifact_id" --json
+```
+
+- `--selection PATH:START[-END]` 读取远端文本，行号从 1 开始，包含首尾两行。`src/main.c:12` 只选第 12 行。越界或超过 6,000 个 UTF-16 代码单元时会在上传附件和提交任务前报错，请缩小选区。
+- `cw follow` 不会新建 Run。省略 ID 时先查找活动任务，再用 `last_run_id`，最后取服务端最近一次记录。跟进成功后会记住 ID。`run` 与 `follow` 共用 `--poll-ms`（默认 1000）、`--mirror-dir DIR` 和 `--no-mirror`，完成后输出 Markdown 或包含 `run`、`trace` 与可选 `mirror` 的 JSON。
+- 跟踪期间按 Ctrl+C 会请求服务端停止对应任务并以 130 退出。若只需离开本地观察，请用 `cw follow --detach-on-interrupt`，Ctrl+C 时仍以 130 退出，远端继续。中断 `build` 或 `smoke` 只会停止本地等待，请先用 `cw trace RUN_ID` 核对服务端结果。镜像开始替换本地文件后会完成本轮同步，避免清单和 Git 状态不一致。
+- `cw analyze` 的位置参数是构建或冒烟记录的 ID，不能与 `--run` 同用。省略记录 ID 时取指定 Run 的最新同类记录，未指定 Run 时依次使用 `last_run_id` 和服务端最近记录。分析会使用 AI 并写入原 Run 的 Trace，普通模式输出 `analysisMarkdown`，`--json` 返回完整服务端结果。分析不会重新构建或启动 QEMU。
 
 ### 自动化脚本示例
 

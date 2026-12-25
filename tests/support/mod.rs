@@ -31,6 +31,7 @@ pub const EMAIL: &str = "student@courseworks.example.edu";
 #[derive(Default)]
 pub struct Server {
     calls: Mutex<Vec<(String, Value)>>,
+    replies: Mutex<HashMap<String, (StatusCode, Value)>>,
     pub polls: AtomicUsize,
     pub busy: AtomicBool,
     pub multi: AtomicBool,
@@ -195,6 +196,13 @@ pub fn archive(files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 impl Server {
+    pub fn reply(&self, call: &str, code: u16, body: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .insert(call.to_owned(), (StatusCode::from_u16(code).unwrap(), body));
+    }
+
     fn record(&self, call: String, body: Value) {
         self.calls.lock().unwrap().push((call, body));
     }
@@ -214,7 +222,10 @@ async fn http(
         serde_json::from_slice(&bytes).unwrap()
     };
     s.record(path.clone(), body.clone());
-    if uri.path() != "/api/auth/login"
+    if uri.path() == "/api/health" {
+        assert!(!headers.contains_key("authorization"));
+    }
+    if !matches!(uri.path(), "/api/auth/login" | "/api/health")
         && headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer mock+token&=")
     {
         return (
@@ -223,8 +234,46 @@ async fn http(
         )
             .into_response();
     }
+    if let Some((status, value)) = s.replies.lock().unwrap().get(&path).cloned() {
+        return (status, Json(value)).into_response();
+    }
+    if s.hang.load(SeqCst)
+        && matches!(
+            path.as_str(),
+            "POST /api/agent/runs/r1/build"
+                | "POST /api/agent/runs/r1/qemu-smoke"
+                | "GET /api/workspace/export.zip"
+        )
+    {
+        std::future::pending::<()>().await;
+    }
     let user = json!({"id":"u2","email":EMAIL,"role":"student","className":"OS"});
+    let profile = json!({"id":"profile1","name":"Personal","model":"example-model","level":"high",
+        "baseUrl":"https://courseworks.example.edu/provider","apiKeyMasked":"***abc","selected":true});
     let result = match path.as_str() {
+        "GET /api/health" => json!({"ok":true}),
+        "POST /api/auth/logout" => return StatusCode::NO_CONTENT.into_response(),
+        "GET /api/ai/settings" => {
+            json!({"settings":{"model":profile["model"],"baseUrl":profile["baseUrl"],
+            "configured":true,"temperature":0.0,"contextWindowTokens":8192,"reasoningEffort":"high",
+            "reasoningEffortOptions":["low","medium","high"],"managedByClass":false,"apiKeyMasked":"***abc"}})
+        }
+        "PUT /api/ai/settings" => {
+            json!({"settings":{"configured":true,"reasoningEffort":body["reasoningEffort"],"model":body["model"]}})
+        }
+        "GET /api/ai/profiles" => json!({"profiles":[profile]}),
+        "POST /api/ai/profiles/profile1/select" => json!({"profile":profile}),
+        "POST /api/ai/profiles/test" => json!({"message":"Courseworks 后端连接成功。"}),
+        "GET /api/ai/class-provider" | "POST /api/ai/class-provider/select" => json!({
+            "currentClass":{"className":"OS","invitationCode":"private-fixture"},
+            "assignment":{"profileName":"Class AI","enforced":false,"quotaStatus":{
+                "usageDate":"2026-01-01","usedTokens":25,"dailyTokenLimit":100,"remainingTokens":75}}}),
+        "POST /api/agent/build-runs/build1/analyze" => {
+            json!({"buildRun":{"id":"build1","analysisMarkdown":"# Build analysis"}})
+        }
+        "POST /api/agent/qemu-smoke-runs/smoke1/analyze" => {
+            json!({"qemuSmokeRun":{"id":"smoke1","analysisMarkdown":"# Smoke analysis"}})
+        }
         "POST /api/auth/login" => {
             assert!(!headers.contains_key("authorization"));
             if s.multi.load(SeqCst) && body["accountId"] != "u2" {
@@ -253,7 +302,8 @@ async fn http(
             if count < 2 || s.hang.load(SeqCst) {
                 json!({"run":{"id":"r1","status":"planning","finishedAt":null}})
             } else {
-                json!({"run":{"id":"r1","status":"completed","finalAnswerMarkdown":"# Done","finishedAt":"now"}})
+                json!({"run":{"id":"r1","status":"completed","finalAnswerMarkdown":"# Done","finishedAt":"now",
+                    "buildRuns":[{"id":"build1"},{"id":"older"}],"qemuSmokeRuns":[{"id":"smoke1"}]}})
             }
         }
         "GET /api/agent/runs/r1/trace" => {

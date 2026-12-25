@@ -77,7 +77,7 @@ impl Api {
     ) -> Result<Response> {
         let url = self.base.join(path)?;
         let mut request = self.client.request(method.clone(), url).query(query);
-        if path != "auth/login" {
+        if !matches!(path, "auth/login" | "health") && self.has_token() {
             request = request.bearer_auth(&self.token);
         }
         if let Some(body) = body {
@@ -101,6 +101,27 @@ impl Api {
     pub async fn download(&self) -> Result<Response> {
         self.request(Method::GET, "workspace/export.zip", None, &[])
             .await
+    }
+
+    pub fn has_token(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    pub async fn health(&self) -> Result<Value> {
+        self.get("health").await
+    }
+
+    pub async fn put(&self, path: &str, body: Value) -> Result<Value> {
+        self.request(Method::PUT, path, Some(&body), &[])
+            .await?
+            .json()
+            .await
+            .with_context(|| format!("invalid JSON from {path}"))
+    }
+
+    pub async fn post_no_content(&self, path: &str) -> Result<()> {
+        self.request(Method::POST, path, None, &[]).await?;
+        Ok(())
     }
 
     pub async fn get(&self, path: &str) -> Result<Value> {

@@ -529,3 +529,598 @@ async fn vnc_preserves_binary_bytes_and_selects_active_session() {
         f.wait_for("presence exit").await;
     }
 }
+
+#[tokio::test]
+async fn ai_default_status_class_quota_and_profiles() {
+    let f = Fixture::start().await;
+    let status = f.json(&["ai"]).await;
+    assert_eq!(f.json(&["ai", "status"]).await, status);
+    assert_eq!(status["settings"]["model"], "example-model");
+    assert_eq!(status["settings"]["apiKeyMasked"], "***abc");
+    assert_eq!(
+        status["classProvider"]["assignment"]["quotaStatus"]["remainingTokens"],
+        75
+    );
+    assert!(!status.to_string().contains("private-fixture"));
+    let human = String::from_utf8(f.output(&["ai"]).await.stdout).unwrap();
+    for part in [
+        "example-model",
+        "***abc",
+        "8192",
+        "low, medium, high",
+        "Class AI",
+        "enforced false",
+        "25 / 100",
+        "75 remaining",
+        "2026-01-01",
+    ] {
+        assert!(human.contains(part), "{part} missing from {human}");
+    }
+    let profiles = f.json(&["ai", "profiles"]).await;
+    assert_eq!(profiles["profiles"][0]["selected"], true);
+    let human = String::from_utf8(f.output(&["ai", "profiles"]).await.stdout).unwrap();
+    for part in [
+        "profile1",
+        "Personal",
+        "high",
+        "example-model",
+        "selected=true",
+        "***abc",
+    ] {
+        assert!(human.contains(part), "{part} missing from {human}");
+    }
+}
+
+#[tokio::test]
+async fn ai_use_personal_or_class_and_reject_ambiguous_input() {
+    let f = Fixture::start().await;
+    assert_eq!(
+        f.json(&["ai", "use", "profile1"]).await["profile"]["id"],
+        "profile1"
+    );
+    assert_eq!(
+        f.json(&["ai", "use", "--class"]).await["assignment"]["profileName"],
+        "Class AI"
+    );
+    for args in [
+        vec!["ai", "use"],
+        vec!["ai", "use", "--class", "profile1"],
+        vec!["ai", "use", "../settings"],
+    ] {
+        assert!(!f.output(&args).await.status.success());
+    }
+    assert_eq!(
+        f.calls(),
+        [
+            "POST /api/ai/profiles/profile1/select",
+            "POST /api/ai/class-provider/select"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ai_effort_preserves_settings_without_sending_keys() {
+    let f = Fixture::start().await;
+    for level in [
+        "default", "minimal", "low", "medium", "high", "xhigh", "max",
+    ] {
+        assert_eq!(
+            f.json(&["ai", "effort", level]).await["settings"]["reasoningEffort"],
+            level
+        );
+        assert_eq!(
+            f.body("PUT /api/ai/settings"),
+            json!({
+                "model":"example-model","baseUrl":"https://courseworks.example.edu/provider",
+                "temperature":0.0,"contextWindowTokens":8192,"reasoningEffort":level
+            })
+        );
+    }
+    f.server.reply(
+        "PUT /api/ai/settings",
+        200,
+        json!({"settings":{"configured":true,"reasoningEffort":"medium"}}),
+    );
+    let out = f.output(&["ai", "effort", "max", "--json"]).await;
+    success(&out);
+    assert_eq!(parse(&out)["settings"]["reasoningEffort"], "medium");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AES returned medium"));
+}
+
+#[tokio::test]
+async fn ai_effort_rejects_invalid_unconfigured_or_class_managed_profiles() {
+    let f = Fixture::start().await;
+    assert!(
+        !f.output(&["ai", "effort", "unknown"])
+            .await
+            .status
+            .success()
+    );
+    for settings in [
+        json!({"configured":false}),
+        json!({"configured":true,"baseUrl":"https://courseworks.example.edu/ai","model":"class","managedByClass":true}),
+    ] {
+        f.server
+            .reply("GET /api/ai/settings", 200, json!({"settings":settings}));
+        assert!(!f.output(&["ai", "effort", "high"]).await.status.success());
+    }
+    assert_eq!(f.calls(), ["GET /api/ai/settings", "GET /api/ai/settings"]);
+}
+
+#[tokio::test]
+async fn ai_test_records_latency_and_reports_errors() {
+    let f = Fixture::start().await;
+    let response = f.json(&["ai", "test"]).await;
+    assert_eq!(response["ok"], true);
+    assert!(response["latencyMs"].is_u64());
+    assert_eq!(f.body("POST /api/ai/profiles/test"), json!({}));
+    f.json(&["ai", "test", "--profile", "profile1"]).await;
+    assert_eq!(
+        f.body("POST /api/ai/profiles/test"),
+        json!({"profileId":"profile1"})
+    );
+    f.server.reply(
+        "POST /api/ai/profiles/test",
+        400,
+        json!({"message":"test timeout"}),
+    );
+    let out = f.output(&["ai", "test", "--json"]).await;
+    assert!(!out.status.success());
+    assert_eq!(parse(&out)["ok"], false);
+    assert!(
+        parse(&out)["error"]
+            .as_str()
+            .unwrap()
+            .contains("test timeout")
+    );
+}
+
+#[tokio::test]
+async fn selections_fetch_remote_text_and_slice_inclusive_lines() {
+    let f = Fixture::start().await;
+    f.server.reply(
+        "GET /api/workspace/file",
+        200,
+        json!({"content":"first\r\n第二行\r\nthird\r\nlast"}),
+    );
+    for (spec, end, text) in [
+        ("dir/source.c:2-3", 3, "第二行\nthird"),
+        ("dir/source.c:2", 2, "第二行"),
+    ] {
+        f.json(&["run", "fix", "--poll-ms", "1", "--selection", spec])
+            .await;
+        assert_eq!(
+            f.body("POST /api/agent/runs")["selection"],
+            json!({
+                "filePath":"dir/source.c","startLine":2,"endLine":end,"text":text
+            })
+        );
+    }
+    assert_eq!(
+        f.calls()[..3],
+        [
+            "GET /api/agent/runs",
+            "GET /api/workspace/file",
+            "POST /api/agent/runs"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn invalid_selection_does_not_upload_or_submit() {
+    let f = Fixture::start().await;
+    f.server.reply(
+        "GET /api/workspace/file",
+        200,
+        json!({"content":"a".repeat(6001)}),
+    );
+    for spec in ["missing", "file:0", "file:4-3", "file:2", "file:1"] {
+        let out = f
+            .output(&["run", "fix", "--selection", spec, "--attach", "missing"])
+            .await;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("selection"));
+    }
+    assert!(f.calls().iter().all(|call| call.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn follow_uses_active_before_saved_id_and_refreshes_mirror() {
+    let f = Fixture::start().await;
+    fs::write(
+        &f.config,
+        json!({"base_url":f.url,"last_run_id":"saved"}).to_string(),
+    )
+    .unwrap();
+    f.server.reply(
+        "GET /api/agent/runs",
+        200,
+        json!({"runs":[
+            {"id":"latest","status":"build_success","finishedAt":"now"},
+            {"id":"r1","status":"planning","finishedAt":null}
+        ]}),
+    );
+    *f.server.zip.lock().unwrap() = archive(&[("new", "content")]);
+    let out = f
+        .output(&["follow", "--poll-ms", "1", "--mirror-dir", "m", "--json"])
+        .await;
+    success(&out);
+    let result = parse(&out);
+    assert_eq!(result["run"]["id"], "r1");
+    assert_eq!(result["trace"].as_array().unwrap().len(), 2);
+    assert!(result["mirror"]["commit"].is_string());
+    assert_eq!(f.saved()["last_run_id"], "r1");
+    assert!(f.calls().iter().all(|call| call.starts_with("GET ")));
+    let progress = String::from_utf8(out.stderr).unwrap();
+    for part in [
+        "Run r1 planning",
+        "Run r1 completed",
+        "[running] read_file",
+        "patch done",
+        "Mirror applying",
+    ] {
+        assert_eq!(progress.matches(part).count(), 1, "{progress}");
+    }
+}
+
+#[tokio::test]
+async fn follow_falls_back_to_latest_then_remembers_completed_run() {
+    let f = Fixture::start().await;
+    f.server.polls.store(4, SeqCst);
+    f.server.reply(
+        "GET /api/agent/runs",
+        200,
+        json!({"runs":[{"id":"r1","status":"completed"}]}),
+    );
+    let out = f.output(&["follow"]).await;
+    success(&out);
+    assert_eq!(out.stdout, b"# Done\n");
+    f.server.reply(
+        "GET /api/agent/runs",
+        200,
+        json!({"runs":[{"id":"latest","status":"completed"}]}),
+    );
+    assert_eq!(f.json(&["follow", "--no-mirror"]).await["run"]["id"], "r1");
+    assert_eq!(f.server.polls.load(SeqCst), 6);
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|s| s.as_str() == "GET /api/agent/runs")
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_interrupt_stops_or_detaches() {
+    for detach in [true, false] {
+        let f = Fixture::start().await;
+        f.server.hang.store(true, SeqCst);
+        let mut cmd = f.auth(&["follow", "r1", "--poll-ms", "60000", "--json"]);
+        if detach {
+            cmd.arg("--detach-on-interrupt");
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        f.wait_for("GET /api/agent/runs/r1/trace").await;
+        interrupt(&mut child).await;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        if detach {
+            assert_eq!(payload["detached"], true);
+        } else {
+            assert_eq!(payload["run"]["status"], "cancelled");
+        }
+        assert_eq!(
+            f.calls().iter().filter(|p| p.ends_with("/stop")).count(),
+            usize::from(!detach)
+        );
+        assert!(!f.calls().contains(&"GET /api/agent/runs".into()));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_build_smoke_and_mirror_never_stops_the_agent() {
+    for (args, path) in [
+        (vec!["build", "r1"], "POST /api/agent/runs/r1/build"),
+        (vec!["smoke", "r1"], "POST /api/agent/runs/r1/qemu-smoke"),
+        (
+            vec!["mirror", "--dir", "m"],
+            "GET /api/workspace/export.zip",
+        ),
+    ] {
+        let f = Fixture::start().await;
+        f.server.hang.store(true, SeqCst);
+        let mut child = f
+            .auth(&args)
+            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        f.wait_for(path).await;
+        interrupt(&mut child).await;
+        assert_eq!(f.calls(), [path]);
+        assert!(!f.dir.path().join("m/.git").exists());
+    }
+}
+
+#[tokio::test]
+async fn analyze_uses_artifact_ids_or_resolves_newest_for_run() {
+    let f = Fixture::start().await;
+    let out = f.output(&["analyze", "build", "build1"]).await;
+    success(&out);
+    assert_eq!(out.stdout, b"# Build analysis\n");
+    assert_eq!(f.calls(), ["POST /api/agent/build-runs/build1/analyze"]);
+    f.server.polls.store(4, SeqCst);
+    let smoke = f.json(&["analyze", "smoke", "--run", "r1"]).await;
+    assert_eq!(
+        smoke["qemuSmokeRun"]["analysisMarkdown"],
+        "# Smoke analysis"
+    );
+    fs::write(
+        &f.config,
+        json!({"base_url":f.url,"last_run_id":"r1"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.json(&["analyze", "build"]).await["buildRun"]["id"],
+        "build1"
+    );
+    assert_eq!(
+        f.calls()[1..],
+        [
+            "GET /api/agent/runs/r1",
+            "POST /api/agent/qemu-smoke-runs/smoke1/analyze",
+            "GET /api/agent/runs/r1",
+            "POST /api/agent/build-runs/build1/analyze"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn analyze_rejects_missing_artifact_and_conflicting_flags() {
+    let f = Fixture::start().await;
+    f.server.reply(
+        "GET /api/agent/runs/latest",
+        200,
+        json!({"run":{"buildRuns":[]}}),
+    );
+    let out = f.output(&["analyze", "build"]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no buildRun artifact"));
+    assert!(
+        !f.output(&["analyze", "smoke", "a", "--run", "r1"])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(
+        f.calls(),
+        ["GET /api/agent/runs", "GET /api/agent/runs/latest"]
+    );
+}
+
+async fn logged_in() -> Fixture {
+    let f = Fixture::start().await;
+    f.json(&["login", "--email", EMAIL, "--password", "fictional"])
+        .await;
+    f
+}
+
+#[tokio::test]
+async fn logout_accepts_204_and_preserves_url_and_mirror_only() {
+    let f = logged_in().await;
+    let mut config = f.saved();
+    config["mirror_dir"] = json!("review");
+    config["last_run_id"] = json!("r1");
+    fs::write(&f.config, config.to_string()).unwrap();
+    let out = f.cli(&["logout", "--json"]).output().await.unwrap();
+    success(&out);
+    assert_eq!(parse(&out)["server_logout"], true);
+    assert_eq!(f.calls(), ["POST /api/auth/login", "POST /api/auth/logout"]);
+    let saved = f.saved();
+    assert_eq!(saved["base_url"], f.url);
+    assert_eq!(saved["mirror_dir"], "review");
+    for key in [
+        "token",
+        "user_id",
+        "email",
+        "role",
+        "class_name",
+        "last_run_id",
+    ] {
+        assert!(saved[key].is_null());
+    }
+    assert!(!f.cli(&["whoami"]).output().await.unwrap().status.success());
+}
+
+#[tokio::test]
+async fn logout_forgets_expired_token_and_all_removes_config() {
+    let f = logged_in().await;
+    f.server
+        .reply("POST /api/auth/logout", 401, json!({"message":"expired"}));
+    let out = f.cli(&["logout", "--json"]).output().await.unwrap();
+    success(&out);
+    assert_eq!(parse(&out)["server_logout"], false);
+    assert_eq!(parse(&out)["local_cleared"], true);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("401"));
+    assert!(f.saved()["token"].is_null());
+    let result = f.json(&["logout", "--all"]).await;
+    assert_eq!(result["config_removed"], true);
+    assert!(!f.config.exists());
+}
+
+fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+}
+
+fn ready(f: &Fixture) {
+    f.server.reply(
+        "GET /api/workspace/status",
+        200,
+        json!({"workspace":{"status":"ready"}}),
+    );
+    f.server.reply(
+        "GET /api/auth/me",
+        200,
+        json!({"email":EMAIL,"role":"student","inviteCode":{"className":"Course A"}}),
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_six_checks_and_noncritical_warnings() {
+    let f = Fixture::start().await;
+    ready(&f);
+    let result = f.json(&["doctor"]).await;
+    assert_eq!(result["checks"].as_array().unwrap().len(), 6);
+    assert!(check(&result, "server_health")["latency_ms"].is_u64());
+    assert!(
+        check(&result, "auth")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Course A")
+    );
+    assert_eq!(check(&result, "ai_provider")["detail"], "example-model");
+    assert_eq!(check(&result, "mirror")["status"], "warn");
+    assert_eq!(result["ok"], true);
+    *f.server.zip.lock().unwrap() = archive(&[("file", "v1")]);
+    f.json(&["mirror", "--dir", "m"]).await;
+    let clean = f.json(&["doctor"]).await;
+    assert!(
+        clean["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["status"] == "pass")
+    );
+    fs::write(f.dir.path().join("m/file"), "modified").unwrap();
+    f.server.busy.store(true, SeqCst);
+    let dirty = f.json(&["doctor"]).await;
+    assert_eq!(check(&dirty, "mirror")["status"], "warn");
+    assert_eq!(check(&dirty, "active_run")["status"], "warn");
+    assert!(
+        check(&dirty, "active_run")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cw follow latest")
+    );
+    assert_eq!(fs::read(f.dir.path().join("m/file")).unwrap(), b"modified");
+    assert!(f.calls().iter().all(|path| path.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn doctor_still_probes_health_without_credentials() {
+    let f = Fixture::start().await;
+    let out = f
+        .cli(&["doctor", "--url", &f.url, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let report = parse(&out);
+    assert_eq!(check(&report, "server_health")["status"], "pass");
+    assert_eq!(check(&report, "auth")["status"], "fail");
+    assert_eq!(f.calls(), ["GET /api/health"]);
+}
+
+#[tokio::test]
+async fn doctor_reports_independent_failures_including_unready_workspace() {
+    let f = Fixture::start().await;
+    f.server.reply("GET /api/health", 200, json!({"ok":false}));
+    f.server
+        .reply("GET /api/auth/me", 401, json!({"message":"expired"}));
+    f.server.reply(
+        "GET /api/ai/settings",
+        200,
+        json!({"settings":{"configured":false}}),
+    );
+    let out = f.output(&["doctor", "--json"]).await;
+    assert!(!out.status.success());
+    let report = parse(&out);
+    assert_eq!(report["ok"], false);
+    for key in ["server_health", "auth", "workspace", "ai_provider"] {
+        assert_eq!(check(&report, key)["status"], "fail");
+    }
+    assert_eq!(check(&report, "active_run")["status"], "pass");
+}
+
+#[tokio::test]
+async fn doctor_treats_low_or_empty_class_quota_as_critical_warning() {
+    let f = Fixture::start().await;
+    ready(&f);
+    for (remaining, expected) in [(0, "exhausted"), (10, "low")] {
+        f.server.reply("GET /api/ai/class-provider",200,json!({"assignment":{"enforced":true,
+            "quotaStatus":{"dailyTokenLimit":100,"remainingTokens":remaining,"usedTokens":100-remaining}}}));
+        let out = f.output(&["doctor", "--json"]).await;
+        assert!(!out.status.success());
+        let report = parse(&out);
+        assert_eq!(check(&report, "ai_provider")["status"], "warn");
+        assert!(
+            check(&report, "ai_provider")["detail"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_mirror_does_not_hide_the_finished_run() {
+    let f = Fixture::start().await;
+    f.server.polls.store(4, SeqCst);
+    let out = f
+        .output(&["follow", "r1", "--mirror-dir", "dest", "--json"])
+        .await;
+    assert!(!out.status.success());
+    let result = parse(&out);
+    assert_eq!(result["run"]["finalAnswerMarkdown"], "# Done");
+    assert!(result["mirror"]["error"].is_string());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Mirror failed"));
+    assert!(f.calls().iter().all(|call| call.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn invalid_follow_keeps_the_previous_id() {
+    let f = Fixture::start().await;
+    fs::write(
+        &f.config,
+        json!({"base_url":f.url,"last_run_id":"saved"}).to_string(),
+    )
+    .unwrap();
+    let out = f.output(&["follow", "missing"]).await;
+    assert!(!out.status.success());
+    assert_eq!(f.saved()["last_run_id"], "saved");
+    assert_eq!(f.calls(), ["GET /api/agent/runs/missing"]);
+}
+
+#[tokio::test]
+async fn doctor_returns_structured_failure_for_missing_or_invalid_url() {
+    let f = Fixture::start().await;
+    for args in [
+        vec!["doctor", "--json"],
+        vec!["doctor", "--url", "file:///example", "--json"],
+    ] {
+        let out = f.cli(&args).output().await.unwrap();
+        assert!(!out.status.success());
+        let result = parse(&out);
+        assert_eq!(result["checks"].as_array().unwrap().len(), 6);
+        assert_eq!(check(&result, "server_health")["status"], "fail");
+    }
+}

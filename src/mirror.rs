@@ -11,7 +11,11 @@ use tempfile::{TempDir, tempfile_in};
 use tokio::io::AsyncWriteExt;
 use zip::ZipArchive;
 
-use crate::{api::Api, config};
+use crate::{
+    api::Api,
+    config,
+    events::{RunContext, RunEvent},
+};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -26,14 +30,14 @@ struct Manifest {
     deleted: BTreeSet<PathBuf>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub dir: PathBuf,
-    files: usize,
-    added: usize,
-    modified: usize,
-    deleted: usize,
-    commit: Option<String>,
+    pub files: usize,
+    pub added: usize,
+    pub modified: usize,
+    pub deleted: usize,
+    pub commit: Option<String>,
 }
 
 pub async fn sync(
@@ -41,7 +45,17 @@ pub async fn sync(
     dir: PathBuf,
     message: Option<String>,
     config_path: &Path,
+    ctx: &RunContext,
 ) -> Result<Report> {
+    let result = download_and_apply(api, dir, message, config_path.to_owned(), ctx).await;
+    match &result {
+        Ok(report) => ctx.emit(RunEvent::MirrorDone(report.clone())),
+        Err(err) => ctx.emit(RunEvent::MirrorFailed(format!("{err:#}"))),
+    }
+    result
+}
+
+fn prepare(dir: PathBuf, config_path: PathBuf) -> Result<(PathBuf, File)> {
     ensure!(
         !dir.as_os_str().is_empty() && !dir.is_symlink(),
         "invalid mirror root"
@@ -60,26 +74,78 @@ pub async fn sync(
             "keep the account config outside the mirror or in its protected .cw directory"
         );
     }
-    let mut response = api.download().await?;
-    let mut file = tokio::fs::File::from_std(tempfile_in(&root)?);
-    let mut bytes = 0u64;
-    while let Some(chunk) = response.chunk().await? {
-        bytes += chunk.len() as u64;
-        ensure!(bytes <= MAX_BYTES, "ZIP exceeds 2 GiB download limit");
-        file.write_all(&chunk).await?;
-    }
-    file.flush().await?;
-    let zip = file.into_std().await;
-    let report = tokio::task::spawn_blocking(move || apply(&root, zip, message)).await??;
-    eprintln!(
-        "{}: {} files, {} added, {} modified, {} deleted",
-        report.dir.display(),
-        report.files,
-        report.added,
-        report.modified,
-        report.deleted
-    );
-    Ok(report)
+
+    let file = tempfile_in(&root)?;
+    Ok((root, file))
+}
+
+async fn download_and_apply(
+    api: &Api,
+    dir: PathBuf,
+    message: Option<String>,
+    config_path: PathBuf,
+    ctx: &RunContext,
+) -> Result<Report> {
+    ctx.check()?;
+    let (root, file) = tokio::task::spawn_blocking(move || prepare(dir, config_path)).await??;
+    ctx.emit(RunEvent::MirrorProgress {
+        phase: "downloading",
+        bytes: 0,
+    });
+    let (zip, bytes) = ctx
+        .cancellable(async {
+            let mut response = api.download().await?;
+            let mut file = tokio::fs::File::from_std(file);
+            let mut bytes = 0u64;
+            let mut reported = 0;
+            while let Some(chunk) = response.chunk().await? {
+                bytes += chunk.len() as u64;
+                ensure!(bytes <= MAX_BYTES, "ZIP exceeds 2 GiB download limit");
+                file.write_all(&chunk).await?;
+                if bytes - reported >= 8 * 1024 * 1024 {
+                    ctx.emit(RunEvent::MirrorProgress {
+                        phase: "downloading",
+                        bytes,
+                    });
+                    reported = bytes;
+                }
+            }
+            file.flush().await?;
+            Ok((file.into_std().await, bytes))
+        })
+        .await?;
+    ctx.emit(RunEvent::MirrorProgress {
+        phase: "extracting",
+        bytes,
+    });
+    let context = ctx.clone();
+    tokio::task::spawn_blocking(move || apply(&root, zip, message, &context)).await?
+}
+
+pub async fn clean(root: PathBuf) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        ensure!(
+            root.is_dir() && !root.is_symlink(),
+            "mirror directory missing or unsafe"
+        );
+        let repo = root.join(".git");
+        ensure!(
+            repo.is_dir() && !repo.is_symlink(),
+            "no standalone Git repository"
+        );
+        Ok(git(
+            &root,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=normal",
+            ],
+        )?
+        .is_empty())
+    })
+    .await?
 }
 
 fn protected(path: &Path) -> bool {
@@ -101,7 +167,29 @@ fn validate(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unpack(mut zip: File, stage: &Path) -> Result<Manifest> {
+fn extract_file(
+    mut input: impl io::Read,
+    out: &mut File,
+    expected: u64,
+    ctx: &RunContext,
+) -> Result<()> {
+    let mut copied = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        ctx.check()?;
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        ensure!(copied <= expected, "invalid ZIP entry size");
+        out.write_all(&buffer[..n])?;
+    }
+    ensure!(copied == expected, "invalid ZIP entry size");
+    Ok(())
+}
+
+fn unpack(mut zip: File, stage: &Path, ctx: &RunContext) -> Result<Manifest> {
     zip.rewind()?;
     let mut archive = ZipArchive::new(zip).context("invalid workspace ZIP")?;
     ensure!(
@@ -111,6 +199,7 @@ fn unpack(mut zip: File, stage: &Path) -> Result<Manifest> {
     let mut snapshot = Manifest::default();
     let mut remaining = MAX_BYTES;
     for index in 0..archive.len() {
+        ctx.check()?;
         let mut entry = archive.by_index(index)?;
         let name = entry.name();
         ensure!(!entry.is_symlink(), "ZIP symlink rejected: {name}");
@@ -145,15 +234,9 @@ fn unpack(mut zip: File, stage: &Path) -> Result<Manifest> {
         );
         fs::create_dir_all(dest.parent().context("missing ZIP parent")?)?;
         let mut out = File::create_new(dest)?;
-        let bytes = io::copy(
-            &mut std::io::Read::take(&mut entry, remaining + 1),
-            &mut out,
-        )?;
-        ensure!(
-            bytes == entry.size() && bytes <= remaining,
-            "invalid ZIP entry size"
-        );
-        remaining -= bytes;
+        let size = entry.size();
+        extract_file(&mut entry, &mut out, size, ctx)?;
+        remaining -= size;
         #[cfg(unix)]
         if entry.unix_mode().unwrap_or(0) & 0o111 != 0 {
             use std::os::unix::fs::PermissionsExt;
@@ -210,9 +293,11 @@ fn unchanged(src: &Path, dest: &Path) -> Result<bool> {
     }
 }
 
-fn apply(root: &Path, zip: File, message: Option<String>) -> Result<Report> {
+fn apply(root: &Path, zip: File, message: Option<String>, ctx: &RunContext) -> Result<Report> {
     let stage = TempDir::new_in(root)?;
-    let mut next = unpack(zip, stage.path())?;
+    let bytes = zip.metadata()?.len();
+    let mut next = unpack(zip, stage.path(), ctx)?;
+    ctx.check()?;
     let metadata = root.join(".cw");
     let manifest = metadata.join("mirror-files.json");
     let lock = metadata.join("mirror.lock");
@@ -241,6 +326,7 @@ fn apply(root: &Path, zip: File, message: Option<String>) -> Result<Report> {
         .chain(&old.directories)
         .chain(&next.directories)
     {
+        ctx.check()?;
         inspect(root, path, &old.files)?;
     }
     if message.is_some() {
@@ -254,6 +340,12 @@ fn apply(root: &Path, zip: File, message: Option<String>) -> Result<Report> {
         );
     }
 
+    // Once mutations begin, finish installing and recording the snapshot together.
+    ctx.check()?;
+    ctx.emit(RunEvent::MirrorProgress {
+        phase: "applying",
+        bytes,
+    });
     let mut report = Report {
         dir: root.to_owned(),
         files: next.files.len(),

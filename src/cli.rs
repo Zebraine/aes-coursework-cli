@@ -30,6 +30,19 @@ pub struct Cli {
 pub enum Command {
     /// Sign in and securely store the account
     Login(Login),
+    /// Sign out and forget the current account locally
+    Logout {
+        /// Remove the active config file, including the URL and mirror path
+        #[arg(long)]
+        all: bool,
+    },
+    /// Check server, account, workspace, AI, active runs and local mirror
+    Doctor,
+    /// Inspect or select AI providers and adjust reasoning effort
+    Ai {
+        #[command(subcommand)]
+        command: Option<AiCommand>,
+    },
     /// Inspect the signed-in user and workspace
     Whoami {
         /// Initialize the workspace through Courseworks
@@ -38,6 +51,15 @@ pub enum Command {
     },
     /// Submit a graded agent request and follow its trace
     Run(Run),
+    /// Watch an existing run (active first, then last submitted or latest)
+    Follow {
+        run_id: Option<String>,
+        #[command(flatten)]
+        watch: Watch,
+        /// Leave the server run running when interrupted
+        #[arg(long)]
+        detach_on_interrupt: bool,
+    },
     /// List recent runs, newest first (server returns up to 20)
     Runs {
         #[arg(long, default_value_t = 20)]
@@ -51,6 +73,16 @@ pub enum Command {
     Build { run_id: Option<String> },
     /// Run the server QEMU smoke test after a successful build
     Smoke { run_id: Option<String> },
+    /// Ask Courseworks to analyze an existing build or smoke result
+    Analyze {
+        #[arg(value_enum)]
+        kind: Artifact,
+        /// Build or smoke artifact ID (defaults to the latest for the run)
+        artifact_id: Option<String>,
+        /// Resolve the latest artifact from this agent run
+        #[arg(long, conflicts_with = "artifact_id", value_name = "RUN_ID")]
+        run: Option<String>,
+    },
     /// Inspect the chat, token usage and course task
     Context,
     /// Compact the current conversation
@@ -136,6 +168,15 @@ pub struct Run {
     /// Request a subtask mode (some AES versions ignore this field)
     #[arg(long, value_enum, default_value = "continue_subtask")]
     pub run_mode: RunMode,
+    /// Include a 1-based inclusive selection from the remote workspace
+    #[arg(long, value_name = "REMOTE_PATH:START[-END]")]
+    pub selection: Option<String>,
+    #[command(flatten)]
+    pub watch: Watch,
+}
+
+#[derive(Args)]
+pub struct Watch {
     /// Time between polls in milliseconds
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
     pub poll_ms: u64,
@@ -153,6 +194,38 @@ pub struct Run {
 pub enum RunMode {
     ContinueSubtask,
     NewSubtask,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Artifact {
+    Build,
+    Smoke,
+}
+
+#[derive(Subcommand)]
+pub enum AiCommand {
+    /// Show effective model settings, class policy and daily quota (default)
+    Status,
+    /// List personal AI profiles and masked keys
+    Profiles,
+    /// Select a personal profile or the class provider
+    Use {
+        #[arg(required_unless_present = "class", conflicts_with = "class")]
+        profile_id: Option<String>,
+        /// Use the class provider
+        #[arg(long)]
+        class: bool,
+    },
+    /// Change reasoning effort for the active personal profile
+    Effort {
+        #[arg(value_parser = ["default", "minimal", "low", "medium", "high", "xhigh", "max"])]
+        level: String,
+    },
+    /// Test connectivity from Courseworks to a personal AI profile
+    Test {
+        #[arg(long, value_name = "PROFILE_ID")]
+        profile: Option<String>,
+    },
 }
 
 #[cfg(test)]

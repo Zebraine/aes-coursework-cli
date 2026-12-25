@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use crate::api::{Api, field, normalize_url};
 use crate::cli::{Cli, Command, Login};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub base_url: String,
@@ -57,7 +57,11 @@ impl State {
         });
         let token_changed = matches!((&config.token, &cli.token), (Some(a),Some(b)) if a != b)
             || matches!((&config.token_scope,&scope), (Some(a),Some(b)) if a != b);
-        if !login && (server_changed || token_changed) {
+        let doctor = matches!(cli.command, Command::Doctor);
+        if doctor && server_changed && scope.is_none() {
+            // Probe a new origin without carrying over credentials or local mirror state.
+            config = Config::default();
+        } else if !login && (server_changed || token_changed) {
             // Keep temporary overrides separate from saved credentials and mirror settings.
             let scope = scope
                 .as_deref()
@@ -78,7 +82,7 @@ impl State {
             .or_else(|| config.token.clone())
             .unwrap_or_default();
         ensure!(
-            login || !token.is_empty(),
+            login || doctor || matches!(cli.command, Command::Logout { .. }) || !token.is_empty(),
             "sign in with cw login or specify CW_TOKEN"
         );
         let api = Api::new(&config.base_url, token)?;
@@ -88,6 +92,32 @@ impl State {
     pub fn save(&self) -> Result<()> {
         write(&self.path, &self.config)
             .with_context(|| format!("cannot save {}", self.path.display()))
+    }
+
+    pub async fn save_async(&self) -> Result<()> {
+        let path = self.path.clone();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || write(&path, &config))
+            .await?
+            .with_context(|| format!("cannot save {}", self.path.display()))
+    }
+
+    pub fn clear_account(&mut self, all: bool) -> Result<()> {
+        if all {
+            return match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => {
+                    Err(err).with_context(|| format!("cannot remove {}", self.path.display()))
+                }
+            };
+        }
+        self.config = Config {
+            base_url: self.config.base_url.clone(),
+            mirror_dir: self.config.mirror_dir.clone(),
+            ..Config::default()
+        };
+        self.save()
     }
 
     pub async fn login(&mut self, api: &Api, args: Login, json_output: bool) -> Result<u8> {
