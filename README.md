@@ -1,0 +1,195 @@
+# aes-coursework-cli (`cw`)
+
+`cw` 是一个基于 Rust 编写的独立命令行客户端，面向未修改的 **AES / Courseworks** 教学系统（官方 REST + WebSocket API）。
+
+它让你可以在本地终端、IDE、**Orca**、**Codex**、**Claude Code** 或 **Antigravity** 中获得高效的命令行与 Agent 协作体验，同时**所有代码修改、编译构建和 QEMU 冒烟测试均通过 Courseworks 服务端正式执行**，完整保留服务端 `.eva_history/session-history.md` 与 `AgentRun` 评分过程记录。
+
+---
+
+## 核心特性
+
+- **100% 保留服务端评分过程**：通过 `POST /api/agent/runs`、`build`、`qemu-smoke` 等官方接口驱动线上 Harness，所有变更都带有真实的 `runId`、`TraceEvent`、`BuildRun` 与 `QemuSmokeRun` 记录。
+- **单向只读 Git 镜像（`cw mirror`）**：将远端工作区安全解压到本地并按次自动 `git commit`，随时用本地 IDE / `git diff` / `git log` 审查每一轮修改，杜绝覆盖远端或破坏评分历史。
+- **Agent / Orca 友好**：全部 18 个子命令支持 `--json`（结果严格输出到 `stdout`，进度与日志输出到 `stderr`），并附带即装即用的 [SKILL.md](SKILL.md)。
+- **流畅的远程终端与原生 VNC**：`cw shell`、`cw lab-exec`、`cw vnc-proxy` 原生接入 OS Lab WebSocket，自动维护 `presence` 心跳并在退出时释放容器。
+- **现代 TLS 兼容性**：内置 `rustls` + `aws-lc-rs`，支持 HTTP/2、系统根证书与 TLS 1.3 后量子密钥交换（`X25519MLKEM768`），兼容各类现代 HTTPS 反代与代理链路。
+
+---
+
+## 安装
+
+### 前置要求
+
+- **Rust 工具链**（Stable，支持 Rust 2024 edition，可通过 [rustup.rs](https://rustup.rs) 安装）
+- **Git**（用于 `cw mirror` 自动生成本地只读快照提交）
+- **C 编译器 / CMake**（Linux/macOS 构建 `aws-lc-sys` 所需，例如 `build-essential`、`cmake`）
+
+### 方式一：一键安装脚本（推荐）
+
+自动编译安装 `cw` 到 `~/.cargo/bin/cw`，并同步安装 Agent Skill 到 `~/.agents/skills/cw-cli/SKILL.md`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Zebraine/aes-coursework-cli/main/install.sh | bash
+```
+
+可选参数（如跳过安装 Skill 或指定分支）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Zebraine/aes-coursework-cli/main/install.sh | bash -s -- --no-skill
+```
+
+### 方式二：克隆仓库后本地安装
+
+```bash
+git clone https://github.com/Zebraine/aes-coursework-cli.git
+cd aes-coursework-cli
+./install.sh
+```
+
+查看安装脚本全部选项：
+
+```bash
+./install.sh --help
+```
+
+### 方式三：直接使用 `cargo install`
+
+```bash
+cargo install --git https://github.com/Zebraine/aes-coursework-cli.git --locked
+```
+
+安装完成后验证：
+
+```bash
+cw --version
+cw --help
+```
+
+*(若提示 `cw: command not found`，请确认 `~/.cargo/bin` 已加入 `PATH`。)*
+
+---
+
+## 快速上手
+
+> `--url` 填写 Courseworks 站点根地址（不含末尾 `/api`），优先使用 `https://`。
+
+```bash
+# 1. 登录学生账号（隐藏密码输入；多班级账号会提示选择 accountId）
+cw login --url https://courseworks.example.edu --email student@courseworks.example.edu
+
+# 2. 查看当前账号与工作区状态（首次使用可加 --init-workspace）
+cw whoami
+cw whoami --init-workspace
+
+# 3. 拉取一份本地只读 Git 镜像（后续 cw run 结束后会自动刷新并 commit）
+cw mirror --dir ./course-review
+
+# 4. 查看远端文件树并提交一次正式的线上 Agent Run
+cw tree
+cw run '检查内核启动流程并修复初始化顺序问题。' --open-file src/main.c
+
+# 5. 查看完整 Trace、执行正式留痕的构建与 QEMU 冒烟测试
+cw trace
+cw build && cw smoke
+
+# 6. 在本地用 Git 查看线上 Agent 刚才的精确改动
+git -C ./course-review log -2 -p
+```
+
+---
+
+## 接入 Orca / 其他 Coding Agent
+
+`install.sh` 默认已将 [SKILL.md](SKILL.md) 安装到 `~/.agents/skills/cw-cli/SKILL.md`。你也可以手动复制或软链接到对应 Agent 的 skills 目录：
+
+```bash
+mkdir -p ~/.agents/skills/cw-cli
+cp SKILL.md ~/.agents/skills/cw-cli/SKILL.md
+```
+
+推荐的 Agent 协作闭环：
+
+1. **只读本地镜像**：让 Orca / Codex / Claude / Antigravity 阅读 `./course-review` 源码与 `git log -p`，分析问题并起草精确指令（不直接改本地镜像文件）。
+2. **线上 Harness 执行**：通过 `cw run --json --stdin < task.md` 将指令提交到 Courseworks 服务端执行，自动刷新本地镜像并拿到 `run_id`。
+3. **同 Run 留痕验证**：用同一 `run_id` 执行 `cw build "$run_id" --json` 与 `cw smoke "$run_id" --json`，将构建与 QEMU 冒烟结果正式写入服务端评估历史。
+
+---
+
+## 评分历史保留机制说明
+
+- **`cw run`**：向 `POST /api/agent/runs` 提交 `work` 模式任务，由服务端创建 `AgentRun`、记录完整 `TraceEvent` 并在所有文件修改事件中绑定真实 `runId`。附件先经暂存接口上传再关联至本次 Run。
+- **`cw build` / `cw smoke`**：调用指定 Run 的 `build` 与 `qemu-smoke` 接口，服务端持久化 `BuildRun` / `QemuSmokeRun` 并刷新 `.eva_history/session-history.md`（`smoke` 需在同一 Run 构建成功后执行）。
+- **单向镜像保护**：故意不提供 `push` / `import` 覆盖命令，也不提供会清空工作区与旧归档的 `/new` 会话重置命令，防止误操作破坏评分记录。
+- **OS Lab 说明**：`cw shell` / `cw lab-exec` 属于独立的实验终端通道，其内部命令不会绑定 `AgentRun`，适合只读调试、查看日志或手动交互；正式提交的代码改动与验证请始终走 `cw run` + `cw build` + `cw smoke`。
+
+---
+
+## 全局选项与凭据安全
+
+全局选项可放在子命令之前或之后：
+
+| 选项 | 说明 |
+| --- | --- |
+| `--url <BASE_URL>` | 覆盖 `CW_URL` 与已保存的服务器地址 |
+| `--token <JWT>` | 覆盖 `CW_TOKEN` 与已保存的令牌（脚本中建议优先用环境变量 `CW_TOKEN`，避免令牌暴露在进程参数中） |
+| `--config <PATH>` | 指定配置文件路径（Linux 默认 `~/.config/cw-cli/config.json`，多账号可用不同配置文件隔离） |
+| `--json` | 将结构化 JSON 写入 `stdout`，所有提示、错误与实时 Trace 输出到 `stderr` |
+
+`cw login` 仅保存服务器地址、JWT、账号元信息和镜像路径，**绝不保存明文密码**；在 Unix 系统上使用原子写入并将文件权限设为 `0600`。支持交互隐藏输入密码或通过 `--password-stdin` 传入。
+
+---
+
+## 子命令速查
+
+| 命令 | 说明 |
+| --- | --- |
+| `cw login --email EMAIL [--url URL] [--account-id ID]` | 登录并安全保存会话（多账号时支持选择 `accountId`） |
+| `cw whoami [--init-workspace]` | 查看当前账号与工作区状态，可选初始化工作区 |
+| `cw run [PROMPT \| --file PATH \| --stdin]` | 提交线上 Agent 任务并实时流式跟踪 Trace，结束后自动同步镜像 |
+| `cw runs [--limit N]` | 列出最近的运行记录（服务端最多返回 20 条，按最新排序） |
+| `cw trace [RUN_ID]` | 查看指定 Run（默认最近一次）的详情与完整工具调用 Trace |
+| `cw stop [RUN_ID]` | 请求服务端中止正在运行的任务（`cw run` 中按 `Ctrl+C` 也会自动调用） |
+| `cw build [RUN_ID]` | 对指定 Run 触发服务端构建（失败返回非零退出码） |
+| `cw smoke [RUN_ID]` | 对指定 Run 触发服务端 QEMU 冒烟测试（失败返回非零退出码） |
+| `cw context` | 查看当前会话历史、上下文窗口占用与课程任务进度 |
+| `cw compact` | 触发服务端会话上下文压缩（上下文接近上限时使用） |
+| `cw checkpoints` | 列出服务端可用的工作区检查点 |
+| `cw restore <CHECKPOINT_ID> [--yes]` | 恢复指定检查点（会替换服务端工作区，需交互确认或 `--yes`） |
+| `cw tree` | 列出远端工作区文件树 |
+| `cw cat <REMOTE_PATH>` | 读取远端单个文本文件内容 |
+| `cw mirror [--dir DIR] [--no-commit] [--message MSG]` | 单向下载并安全同步本地只读 Git 镜像 |
+| `cw shell` | 打开交互式 OS Lab Bash 终端（支持 raw mode 与窗口自适应，`exit` 或 `Ctrl+C` 退出） |
+| `cw lab-exec <CMD> [--timeout 60]` | 在临时 OS Lab 容器中非交互执行一条 Bash 命令并透传真实退出码 |
+| `cw vnc-proxy [--bind 127.0.0.1] [--port 5900] [--session-id ID]` | 将本地 TCP 端口转发到 OS Lab 二进制 VNC WebSocket，供原生 VNC 客户端连接 |
+
+### 自动化脚本示例
+
+```bash
+set -euo pipefail
+cw run --file task.md --attach screenshot.png --open-file src/main.c src/boot.c \
+  --poll-ms 1000 --json > run.json
+run_id=$(jq -er '.run.id' run.json)
+cw build "$run_id" --json
+cw smoke "$run_id" --json
+```
+
+### 镜像安全与 OS Lab 细节
+
+- **ZIP 防护**：`cw mirror` 流式下载 `export.zip` 到临时目录，严格拦截符号链接、绝对路径与 `..` 路径穿越（zip-slip），跳过受保护的 `.git/` 与 `.cw/`，通过 `.cw/` 清单精确清理远端已删除文件。
+- **VNC 前置条件**：服务端 `/lab/open` 默认拉起 Bash 容器，使用 `cw vnc-proxy` 前需先在对应实验会话内启动带图形/VNC 监听的 QEMU 进程；默认仅绑定 `127.0.0.1`。
+- **容器清理**：所有 OS Lab 命令均维护 `presence` WebSocket 心跳，退出时自动关闭自身创建的 Shell 并发送 `{"type":"exit"}` 释放服务端容器资源。
+
+---
+
+## 本地开发与测试
+
+测试套件基于本地 `axum` HTTP/WebSocket Mock 服务器运行，无需连接真实 Courseworks 服务器：
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+./target/release/cw --help
+```
+
+Agent 工作流规范详见 [SKILL.md](SKILL.md)。

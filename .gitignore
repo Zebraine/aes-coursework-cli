@@ -1,0 +1,4 @@
+/target/
+/.cw/
+/config.json
+.env
